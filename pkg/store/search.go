@@ -100,11 +100,21 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 // vectorSearch performs vector similarity search using in-memory index or flat scan.
 // Respects ctx cancellation during flat scan iteration.
 func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, query []float32, opts types.SearchOptions) ([]types.ScoredEmbedding, error) {
-	var rawResults []types.ScoredEmbedding
+	hasFilter := opts.DocID != "" || len(opts.ACL) > 0 || len(opts.MetadataFilter) > 0 || len(opts.MetadataExists) > 0
+
+	// Number of results to keep after filtering. TopK <= 0 means "no limit".
+	limit := opts.TopK
 
 	// Try in-memory index first.
 	if idx, ok := s.indexes[collectionID]; ok && idx.Len() > 0 {
-		searchResults, err := idx.Search(query, opts.TopK)
+		// When metadata/doc/ACL filters are active, request the full candidate
+		// set so filtering does not drop valid matches that fall outside TopK
+		// (filtering must happen before truncation to preserve recall).
+		fetchK := opts.TopK
+		if hasFilter {
+			fetchK = idx.Len()
+		}
+		searchResults, err := idx.Search(query, fetchK)
 		if err != nil {
 			return nil, err
 		}
@@ -116,30 +126,7 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 		for _, r := range searchResults {
 			pairs = append(pairs, pair{r.ID, r.Score})
 		}
-		meta, err := s.batchLoadEmbeddings(collectionID, pairs)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range pairs {
-			emb, ok := meta[p.embID]
-			if !ok {
-				continue
-			}
-			if opts.DocID != "" && emb.DocID != opts.DocID {
-				continue
-			}
-			if len(opts.ACL) > 0 && !hasACLMatch(emb.ACL, opts.ACL) {
-				continue
-			}
-			if len(opts.MetadataFilter) > 0 && !hasMetadataMatch(emb.Metadata, opts.MetadataFilter, opts.MetadataExists) {
-				continue
-			}
-			rawResults = append(rawResults, types.ScoredEmbedding{
-				Embedding: *emb,
-				Score:     p.score,
-			})
-		}
-		return rawResults, nil
+		return s.filterAndLimit(collectionID, pairs, opts, limit)
 	}
 
 	// Fallback: flat scan from Badger.
@@ -169,37 +156,79 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 	sort.Slice(pairs, func(i, j int) bool {
 		return pairs[i].score > pairs[j].score
 	})
-	if opts.TopK > 0 && len(pairs) > opts.TopK {
-		pairs = pairs[:opts.TopK]
-	}
 
-	// Batch-load all candidate metadata in a single transaction.
+	// Load metadata in a single transaction, apply filters BEFORE truncating
+	// to TopK so valid matches beyond TopK survive, and attach the raw vector
+	// for downstream embedding access.
 	meta, err := s.batchLoadEmbeddings(collectionID, pairs)
 	if err != nil {
 		return nil, err
 	}
-
+	results := make([]types.ScoredEmbedding, 0, len(pairs))
 	for _, p := range pairs {
 		emb, ok := meta[p.embID]
 		if !ok {
 			continue
 		}
-		if opts.DocID != "" && emb.DocID != opts.DocID {
-			continue
-		}
-		if len(opts.ACL) > 0 && !hasACLMatch(emb.ACL, opts.ACL) {
-			continue
-		}
-		if len(opts.MetadataFilter) > 0 && !hasMetadataMatch(emb.Metadata, opts.MetadataFilter, opts.MetadataExists) {
+		if !matchesFilter(emb, opts) {
 			continue
 		}
 		emb.Vector = vectors[p.embID]
-		rawResults = append(rawResults, types.ScoredEmbedding{
+		results = append(results, types.ScoredEmbedding{
 			Embedding: *emb,
 			Score:     p.score,
 		})
+		if limit > 0 && len(results) >= limit {
+			break
+		}
 	}
-	return rawResults, nil
+	return results, nil
+}
+
+// matchesFilter reports whether an embedding satisfies the DocID, ACL, and
+// metadata filters in opts. Returns true when no filters are set.
+func matchesFilter(emb *types.Embedding, opts types.SearchOptions) bool {
+	if opts.DocID != "" && emb.DocID != opts.DocID {
+		return false
+	}
+	if len(opts.ACL) > 0 && !hasACLMatch(emb.ACL, opts.ACL) {
+		return false
+	}
+	if len(opts.MetadataFilter) > 0 && !hasMetadataMatch(emb.Metadata, opts.MetadataFilter, opts.MetadataExists) {
+		return false
+	}
+	return true
+}
+
+// filterAndLimit applies the filters to the given score-sorted candidates and
+// returns up to limit results. Candidates are already ordered by descending
+// score, so filtering then truncating preserves recall.
+func (s *BadgerStore) filterAndLimit(collectionID string, pairs []pair, opts types.SearchOptions, limit int) ([]types.ScoredEmbedding, error) {
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	meta, err := s.batchLoadEmbeddings(collectionID, pairs)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]types.ScoredEmbedding, 0, len(pairs))
+	for _, p := range pairs {
+		emb, ok := meta[p.embID]
+		if !ok {
+			continue
+		}
+		if !matchesFilter(emb, opts) {
+			continue
+		}
+		results = append(results, types.ScoredEmbedding{
+			Embedding: *emb,
+			Score:     p.score,
+		})
+		if limit > 0 && len(results) >= limit {
+			break
+		}
+	}
+	return results, nil
 }
 
 // batchLoadEmbeddings loads multiple embeddings in a single DB transaction.

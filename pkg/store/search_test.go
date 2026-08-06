@@ -132,3 +132,47 @@ func TestUnindexFTS(t *testing.T) {
 		t.Error("expected no FTS match after unindex")
 	}
 }
+
+// TestVectorSearch_FilterBeforeTopK verifies that MetadataFilter/DocID filters
+// are applied BEFORE TopK truncation, so valid matches are not silently dropped
+// when they fall outside the top-K nearest neighbors.
+func TestVectorSearch_FilterBeforeTopK(t *testing.T) {
+	cfg := types.DefaultConfig()
+	cfg.Path = t.TempDir()
+	cfg.IndexType = "flat" // deterministic: flat index truncates to TopK
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if _, err := s.CreateCollection("c"); err != nil {
+		t.Fatal(err)
+	}
+	// d1 ranks closest to the query; d2 is the filtered target.
+	if _, err := s.Upsert("c", "d1", []float32{1, 0, 0}, "one", map[string]string{"doc_id": "1"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Upsert("c", "d2", []float32{0, 1, 0}, "two", map[string]string{"doc_id": "2"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadIndex("c"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query biased toward d1 but filter for doc_id=d2 with TopK=1.
+	// d2 must be returned even though it is not the top-1 nearest neighbor.
+	res, err := s.Search("c", []float32{1, 0, 0}, types.SearchOptions{
+		TopK:           1,
+		MetadataFilter: map[string]string{"doc_id": "2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("filtered search with TopK=1: expected 1 result (d2), got %d", len(res))
+	}
+	if res[0].DocID != "d2" {
+		t.Errorf("expected result doc d2, got %q", res[0].DocID)
+	}
+}
