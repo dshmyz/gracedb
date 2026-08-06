@@ -49,7 +49,7 @@ func parseNTriplesLine(line string) (*Triple, error) {
 }
 
 func tripleID(s, p, o Term) string {
-	h := sha256.Sum256([]byte(s.Value + "|" + p.Value + "|" + o.Value))
+	h := sha256.Sum256([]byte(hashTerm(s) + "|" + hashTerm(p) + "|" + hashTerm(o)))
 	return hex.EncodeToString(h[:8])
 }
 
@@ -74,12 +74,19 @@ func parseNTriplesTokens(line string) []string {
 			tokens = append(tokens, line[i:i+j+1])
 			i += j + 1
 		} else if line[i] == '"' {
-			// Literal.
+			// Literal. The closing quote is a real terminator only when it is
+			// not escaped (preceded by an even number of backslashes).
 			j := i + 1
 			for j < len(line) {
-				if line[j] == '"' && line[j-1] != '\\' {
-					j++
-					break
+				if line[j] == '"' {
+					slashes := 0
+					for k := j - 1; k >= i && line[k] == '\\'; k-- {
+						slashes++
+					}
+					if slashes%2 == 0 {
+						j++
+						break
+					}
 				}
 				j++
 			}
@@ -129,34 +136,81 @@ func parseNTerm(s string) (Term, error) {
 		return NewIRI(s[1 : len(s)-1]), nil
 	}
 	if strings.HasPrefix(s, "\"") {
-		// Remove quotes.
-		content := s[1:]
-		if strings.HasSuffix(content, "\"") {
-			content = content[:len(content)-1]
-		}
-
-		// Check for language tag.
-		if at := strings.Index(content, "\"@"); at > 0 {
-			val := content[:at]
-			lang := content[at+2:]
-			return NewLangLiteral(val, lang), nil
-		}
-
-		// Check for datatype.
-		if caret := strings.Index(content, "\"^^"); caret > 0 {
-			val := content[:caret]
-			dt := content[caret+3:]
-			if strings.HasPrefix(dt, "<") && strings.HasSuffix(dt, ">") {
-				dt = dt[1 : len(dt)-1]
+		// Locate the closing quote that is not part of an escape sequence.
+		// A quote is a real terminator only when preceded by an even number of
+		// backslashes (""\" -> escaped quote inside the value, "\\\"" -> end).
+		i := 1
+		for i < len(s) {
+			if s[i] == '"' {
+				slashes := 0
+				for j := i - 1; j >= 1 && s[j] == '\\'; j-- {
+					slashes++
+				}
+				if slashes%2 == 0 {
+					break
+				}
 			}
-			return NewTypedLiteral(val, dt), nil
+			i++
+		}
+		if i >= len(s) {
+			return Term{}, fmt.Errorf("unterminated literal: %s", s)
 		}
 
-		// Handle escaped quotes.
-		val := strings.ReplaceAll(content, "\\\"", "\"")
-		return NewLiteral(val), nil
+		val := unescapeLiteral(s[1:i])
+		rest := s[i+1:]
+
+		switch {
+		case rest == "":
+			return NewLiteral(val), nil
+		case strings.HasPrefix(rest, "@"):
+			return NewLangLiteral(val, strings.TrimPrefix(rest, "@")), nil
+		case strings.HasPrefix(rest, "^^"):
+			dt := strings.TrimPrefix(rest, "^^")
+			dt = strings.TrimPrefix(dt, "<")
+			dt = strings.TrimSuffix(dt, ">")
+			return NewTypedLiteral(val, dt), nil
+		default:
+			return Term{}, fmt.Errorf("unexpected literal suffix: %s", rest)
+		}
 	}
 	return Term{}, fmt.Errorf("unknown term format: %s", s)
+}
+
+// unescapeLiteral converts N-Triples escape sequences back into the characters
+// they represent. It processes a single pass so that "\\" (which represents a
+// literal backslash) is not re-escaped when followed by '"' or another '\'.
+func unescapeLiteral(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '\\':
+				b.WriteByte('\\')
+				i++
+			case '"':
+				b.WriteByte('"')
+				i++
+			case 'n':
+				b.WriteByte('\n')
+				i++
+			case 'r':
+				b.WriteByte('\r')
+				i++
+			case 't':
+				b.WriteByte('\t')
+				i++
+			default:
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // formatNTriples formats a triple in N-Triples syntax.
@@ -190,5 +244,7 @@ func escapeLiteral(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "\"", "\\\"")
 	s = strings.ReplaceAll(s, "\n", "\\n")
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	s = strings.ReplaceAll(s, "\t", "\\t")
 	return s
 }

@@ -48,6 +48,13 @@ type TriplePattern struct {
 	Subject   *Term
 	Predicate *Term
 	Object    *Term
+	// SubjectVar/PredicateVar/ObjectVar carry the SPARQL variable name bound to
+	// each position (with leading '?'), empty when the position is a constant.
+	// They are only consulted by SPARQLSelect when materializing bindings, so
+	// plain matchers (Query, matchesPattern) are unaffected.
+	SubjectVar   string
+	PredicateVar string
+	ObjectVar    string
 	Graph     string
 	Inferred  *bool
 	Limit     int
@@ -222,20 +229,21 @@ func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
 	for _, p := range patterns {
 		var next []map[string]Term
 		for _, b := range bindings {
-			// Fill in bound variables into pattern.
+			// Fill in bound variables into pattern using the variable names
+			// the user actually wrote in the query.
 			resolved := p
-			if resolved.Subject == nil {
-				if v, ok := b["?s"]; ok {
+			if resolved.Subject == nil && p.SubjectVar != "" {
+				if v, ok := b[p.SubjectVar]; ok {
 					resolved.Subject = &v
 				}
 			}
-			if resolved.Predicate == nil {
-				if v, ok := b["?p"]; ok {
+			if resolved.Predicate == nil && p.PredicateVar != "" {
+				if v, ok := b[p.PredicateVar]; ok {
 					resolved.Predicate = &v
 				}
 			}
-			if resolved.Object == nil {
-				if v, ok := b["?o"]; ok {
+			if resolved.Object == nil && p.ObjectVar != "" {
+				if v, ok := b[p.ObjectVar]; ok {
 					resolved.Object = &v
 				}
 			}
@@ -246,14 +254,14 @@ func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
 			}
 			for _, t := range triples {
 				newBinding := copyMap(b)
-				if p.Subject == nil {
-					newBinding["?s"] = t.Subject
+				if p.Subject == nil && p.SubjectVar != "" {
+					newBinding[p.SubjectVar] = t.Subject
 				}
-				if p.Predicate == nil {
-					newBinding["?p"] = t.Predicate
+				if p.Predicate == nil && p.PredicateVar != "" {
+					newBinding[p.PredicateVar] = t.Predicate
 				}
-				if p.Object == nil {
-					newBinding["?o"] = t.Object
+				if p.Object == nil && p.ObjectVar != "" {
+					newBinding[p.ObjectVar] = t.Object
 				}
 				next = append(next, newBinding)
 			}
@@ -426,6 +434,12 @@ func termsEqual(a, b Term) bool {
 	if a.Kind != b.Kind {
 		return false
 	}
+	if a.Datatype != b.Datatype {
+		return false
+	}
+	if a.Language != b.Language {
+		return false
+	}
 	return a.Value == b.Value
 }
 
@@ -436,8 +450,17 @@ func termKey(t Term) string {
 	return t.Value
 }
 
+// hashTerm yields a stable string that distinguishes two RDF terms even when
+// they share a Value but differ in Kind, Datatype, or Language — e.g. the
+// plain literal "5", the typed literal "5"^^xsd:integer, and the
+// language-tagged literal "5"@en. Folding every facet into the hash prevents
+// distinct triples from silently colliding to the same ID.
+func hashTerm(t Term) string {
+	return fmt.Sprintf("%s|%s|%s|%s", t.Kind, t.Datatype, t.Language, t.Value)
+}
+
 func hashTriple(t *Triple) string {
-	h := sha256.Sum256([]byte(t.Subject.Value + "|" + t.Predicate.Value + "|" + t.Object.Value))
+	h := sha256.Sum256([]byte(hashTerm(t.Subject) + "|" + hashTerm(t.Predicate) + "|" + hashTerm(t.Object)))
 	return hex.EncodeToString(h[:8])
 }
 

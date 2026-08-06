@@ -24,7 +24,9 @@ func parseSimplifiedSPARQL(query string) ([]TriplePattern, []string, error) {
 			selectPart := strings.TrimSpace(query[7:whereIdx])
 			for _, v := range strings.Fields(selectPart) {
 				if strings.HasPrefix(v, "?") || strings.HasPrefix(v, "$") {
-					vars = append(vars, strings.TrimPrefix(v, "$"))
+					// Normalize both '$' and '?' to '?' so the projection key
+					// matches the variable names used in the WHERE clause.
+					vars = append(vars, "?"+v[1:])
 				}
 			}
 		}
@@ -74,23 +76,33 @@ func parseTriplePattern(s string) (TriplePattern, error) {
 	pred := parseTerm(tokens[1])
 	obj := parseTerm(tokens[2])
 
-	// Variables (empty Kind) become nil in pattern (wildcard).
-	var sp, pp, op *Term
+	p := TriplePattern{}
+	// Variables (empty Kind) become nil in pattern (wildcard); remember the
+	// bound variable name so SPARQLSelect can project under the user's name.
+	// Normalize '$' to '?' so WHERE and SELECT agree on the key.
+	varName := func(tok string) string {
+		if strings.HasPrefix(tok, "?") || strings.HasPrefix(tok, "$") {
+			return "?" + tok[1:]
+		}
+		return tok
+	}
 	if subj.Kind != "" {
-		sp = &subj
+		p.Subject = &subj
+	} else {
+		p.SubjectVar = varName(tokens[0])
 	}
 	if pred.Kind != "" {
-		pp = &pred
+		p.Predicate = &pred
+	} else {
+		p.PredicateVar = varName(tokens[1])
 	}
 	if obj.Kind != "" {
-		op = &obj
+		p.Object = &obj
+	} else {
+		p.ObjectVar = varName(tokens[2])
 	}
 
-	return TriplePattern{
-		Subject:   sp,
-		Predicate: pp,
-		Object:    op,
-	}, nil
+	return p, nil
 }
 
 func tokenizeSPARQL(s string) []string {
