@@ -327,6 +327,7 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 		finalScore      float64
 		semanticScore   float64
 		lexicalScore    float64
+		strengthScore   float64
 		importanceScore float64
 		recencyScore    float64
 	}
@@ -379,11 +380,16 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 		if err != nil || rec == nil || memoryExpired(rec) {
 			continue
 		}
+		if rec.Archived && !req.IncludeArchived {
+			continue
+		}
+		recencyScore := memoryRecencyScore(rec, now, memoryRecencyHalfLife(req))
+		score.strengthScore = rec.Strength(now)
 		score.importanceScore = clamp01(rec.Importance)
-		score.recencyScore = memoryRecencyScore(rec, now, memoryRecencyHalfLife(req))
+		score.recencyScore = recencyScore
 		score.finalScore = score.semanticScore*weights.semantic +
 			score.lexicalScore*weights.lexical +
-			score.importanceScore*weights.importance +
+			score.strengthScore*weights.importance +
 			score.recencyScore*weights.recency
 		records[score.memoryID] = rec
 		candidates = append(candidates, score)
@@ -411,6 +417,7 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 			FinalScore:      sm.finalScore,
 			SemanticScore:   sm.semanticScore,
 			LexicalScore:    sm.lexicalScore,
+			StrengthScore:   sm.strengthScore,
 			ImportanceScore: sm.importanceScore,
 			RecencyScore:    sm.recencyScore,
 		})
@@ -422,11 +429,11 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 	}, nil
 }
 
-// listBucketMemories lists all non-expired memories in a bucket, newest first.
-// It is used when SearchMemory is called with no query and no query vector, so
-// "list everything" flows (e.g. ListDiaryEntries) work instead of returning
-// nothing. Each hit is scored by recency (and importance) so results are still
-// ordered deterministically.
+// listBucketMemories lists all non-expired memories in a bucket, ranked by
+// strength (then recency as a tiebreaker). It is used when SearchMemory is
+// called with no query and no query vector, so "list everything" flows (e.g.
+// ListDiaryEntries) work instead of returning nothing. Archived memories are
+// hidden unless IncludeArchived is set.
 func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID string) (*types.MemorySearchResponse, error) {
 	memIDs, err := s.scanBucketMemoryIDs(bucketID)
 	if err != nil {
@@ -452,8 +459,12 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 		if err != nil || rec == nil || memoryExpired(rec) {
 			continue
 		}
-		score := clamp01(rec.Importance)*weights.importance +
-			memoryRecencyScore(rec, now, halfLife)*weights.recency
+		if rec.Archived && !req.IncludeArchived {
+			continue
+		}
+		strength := rec.Strength(now)
+		recency := memoryRecencyScore(rec, now, halfLife)
+		score := strength*weights.importance + recency*weights.recency
 		cands = append(cands, candidate{record: rec, score: score})
 	}
 
@@ -613,6 +624,28 @@ func (s *BadgerStore) loadMemory(txn *badger.Txn, memoryID string) (*types.Memor
 			if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 				record.UpdatedAt = t
 			}
+		}
+	}
+	if v, ok := metadata["access_count"]; ok {
+		switch n := v.(type) {
+		case float64:
+			record.AccessCount = uint64(n)
+		case int:
+			record.AccessCount = uint64(n)
+		case uint64:
+			record.AccessCount = n
+		}
+	}
+	if v, ok := metadata["last_access_at"]; ok {
+		if s, ok := v.(string); ok && s != "" {
+			if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				record.LastAccessAt = &t
+			}
+		}
+	}
+	if v, ok := metadata["archived"]; ok {
+		if b, ok := v.(bool); ok {
+			record.Archived = b
 		}
 	}
 	record.Metadata = metadata
@@ -999,4 +1032,180 @@ func cloneAnyMap(m map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// ArchiveOptions controls ArchiveWeakMemories.
+type ArchiveOptions struct {
+	// StrengthThreshold: memories with Strength strictly below this are weak.
+	StrengthThreshold float64
+	// MaxIdle: memories idle longer than this (since last access/creation) are
+	// considered candidates. Zero means any positive idle qualifies.
+	MaxIdle time.Duration
+}
+
+// archivedRatioThreshold clamps an archive strength threshold into [0,1].
+func archivedRatioThreshold(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
+// TouchMemory atomically records a single access: increments AccessCount and
+// refreshes LastAccessAt to now.
+func (s *BadgerStore) TouchMemory(bucketID, memoryID string) error {
+	_ = bucketID // bucket is derived from memoryID's index
+	return s.Update(func(txn *badger.Txn) error {
+		return touchMemoryTxn(txn, memoryID, time.Now())
+	})
+}
+
+// TouchMemories atomically records access for many memories in one transaction.
+func (s *BadgerStore) TouchMemories(memoryIDs []string) error {
+	return s.Update(func(txn *badger.Txn) error {
+		now := time.Now()
+		for _, id := range memoryIDs {
+			if err := touchMemoryTxn(txn, id, now); err != nil && err != badger.ErrKeyNotFound {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// touchMemoryTxn updates the access bookkeeping for a single memory inside an
+// existing transaction.
+func touchMemoryTxn(txn *badger.Txn, memoryID string, now time.Time) error {
+	bucketID, err := extractBucketIDFromMemoryID(txn, memoryID)
+	if err != nil {
+		if err == badger.ErrKeyNotFound {
+			return badger.ErrKeyNotFound
+		}
+		return err
+	}
+	memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID))
+	item, err := txn.Get(memKey)
+	if err != nil {
+		return err
+	}
+	var metadata map[string]any
+	if err := item.Value(func(val []byte) error {
+		return json.Unmarshal(val, &metadata)
+	}); err != nil {
+		return err
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+
+	var count uint64
+	if v, ok := metadata["access_count"]; ok {
+		switch n := v.(type) {
+		case float64:
+			count = uint64(n)
+		case int:
+			count = uint64(n)
+		case uint64:
+			count = n
+		}
+	}
+	count++
+	metadata["access_count"] = count
+	metadata["last_access_at"] = now.Format(time.RFC3339Nano)
+	metadata["updated_at"] = now.Format(time.RFC3339Nano)
+
+	b, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	return txn.Set(memKey, b)
+}
+
+// ArchiveWeakMemories scans a bucket and archives (or un-archives) memories that
+// are simultaneously low-strength and long-idle. It returns the number of
+// memories whose Archived flag changed. It is idempotent: re-running marks no
+// additional memory unless their strength/idle state changed.
+func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) (int, error) {
+	threshold := archivedRatioThreshold(opts.StrengthThreshold)
+	memIDs, err := s.scanBucketMemoryIDs(bucketID)
+	if err != nil {
+		return 0, err
+	}
+	if len(memIDs) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now()
+
+	var toChange []string
+	for _, id := range memIDs {
+		var rec *types.MemoryRecord
+		err := s.View(func(txn *badger.Txn) error {
+			var err error
+			rec, err = s.loadMemory(txn, id)
+			return err
+		})
+		if err != nil || rec == nil || memoryExpired(rec) {
+			continue
+		}
+		if rec.Archived { // already archived
+			continue
+		}
+		if rec.Strength(now) >= threshold {
+			continue // strong enough to keep
+		}
+		idle := now.Sub(rec.CreatedAt)
+		if rec.LastAccessAt != nil {
+			idle = now.Sub(*rec.LastAccessAt)
+		}
+		if opts.MaxIdle > 0 && idle < opts.MaxIdle {
+			continue // not idle long enough
+		}
+		toChange = append(toChange, id)
+	}
+	if len(toChange) == 0 {
+		return 0, nil
+	}
+
+	err = s.Update(func(txn *badger.Txn) error {
+		for _, id := range toChange {
+			if err := setMemoryArchivedTxn(txn, id, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return len(toChange), err
+}
+
+// setMemoryArchivedTxn sets a memory's Archived flag and persists it.
+func setMemoryArchivedTxn(txn *badger.Txn, memoryID string, archived bool) error {
+	bucketID, err := extractBucketIDFromMemoryID(txn, memoryID)
+	if err != nil {
+		return err
+	}
+	memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID))
+	item, err := txn.Get(memKey)
+	if err != nil {
+		return err
+	}
+	var metadata map[string]any
+	if err := item.Value(func(val []byte) error {
+		return json.Unmarshal(val, &metadata)
+	}); err != nil {
+		return err
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	metadata["archived"] = archived
+	metadata["updated_at"] = time.Now().Format(time.RFC3339Nano)
+	b, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	return txn.Set(memKey, b)
 }

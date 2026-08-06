@@ -86,3 +86,231 @@ func TestSearchMemory_EmptyQueryExcludesExpired(t *testing.T) {
 		t.Errorf("expected 'active memory', got %q", resp.Results[0].Memory.Content)
 	}
 }
+
+// TestTouchMemory_RecordsAccess verifies TouchMemory atomically increments
+// AccessCount and refreshes LastAccessAt on a saved memory.
+func TestTouchMemory_RecordsAccess(t *testing.T) {
+	s := newTestStore(t)
+
+	saved, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u1",
+		Namespace: "diary",
+		Content:   "a memory to touch",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucketID := "memory:user:u1:diary"
+
+	if err := s.TouchMemory(bucketID, saved.ID); err != nil {
+		t.Fatalf("TouchMemory failed: %v", err)
+	}
+	if err := s.TouchMemory(bucketID, saved.ID); err != nil {
+		t.Fatalf("TouchMemory #2 failed: %v", err)
+	}
+
+	// Re-list to observe the updated record.
+	resp, err := s.SearchMemory(types.MemorySearchRequest{
+		Query:     "",
+		UserID:    "u1",
+		Namespace: "diary",
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("expected 1 memory, got %d", len(resp.Results))
+	}
+	rec := resp.Results[0].Memory
+	if rec.AccessCount != 2 {
+		t.Errorf("expected AccessCount=2 after two touches, got %d", rec.AccessCount)
+	}
+	if rec.LastAccessAt == nil {
+		t.Errorf("expected LastAccessAt to be set after touch")
+	}
+}
+
+// TestArchiveWeakMemories_MarksWeakOnly verifies ArchiveWeakMemories archives
+// low-strength idle memories but keeps strong ones, and is idempotent.
+func TestArchiveWeakMemories_MarksWeakOnly(t *testing.T) {
+	s := newTestStore(t)
+
+	bucketID := "memory:user:u1:diary"
+	// A strong, frequently-reviewed memory (created long ago but touched now).
+	strong, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u1",
+		Namespace: "diary",
+		Content:   "important pinned reference",
+		Importance: 0.9,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A weak idle memory.
+	if _, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u1",
+		Namespace: "diary",
+		Content:   "forgotten note",
+		Importance: 0.1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Touch the strong one so its strength stays high from recent review.
+	if err := s.TouchMemory(bucketID, strong.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// MaxIdle=0 means "any positive idle qualifies", so the decision is driven by
+	// strength: the weak, unreviewed memory is archived while the strong one is
+	// not. (A real long-idle test would need time control; strength here is the
+	// signal under test.)
+	archived, err := s.ArchiveWeakMemories(bucketID, ArchiveOptions{
+		StrengthThreshold: 0.5,
+		MaxIdle:           0,
+	})
+	if err != nil {
+		t.Fatalf("ArchiveWeakMemories failed: %v", err)
+	}
+	if archived != 1 {
+		t.Errorf("expected 1 archived, got %d", archived)
+	}
+
+	// Archived run again -> idempotent, nothing new.
+	archived2, err := s.ArchiveWeakMemories(bucketID, ArchiveOptions{
+		StrengthThreshold: 0.5,
+		MaxIdle:           0,
+	})
+	if err != nil {
+		t.Fatalf("ArchiveWeakMemories #2 failed: %v", err)
+	}
+	if archived2 != 0 {
+		t.Errorf("expected 0 archived on second run (idempotent), got %d", archived2)
+	}
+
+	// Strong memory not archived.
+	resp, err := s.SearchMemory(types.MemorySearchRequest{
+		Query:     "",
+		UserID:    "u1",
+		Namespace: "diary",
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range resp.Results {
+		if hit.Memory.Archived {
+			t.Errorf("memory %q should not be archived", hit.Memory.ID)
+		}
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("expected only the strong memory after archiving, got %d results", len(resp.Results))
+	}
+}
+
+// TestSearchMemory_ExcludesArchivedByDefault verifies archived memories are
+// hidden from search unless IncludeArchived is set.
+func TestSearchMemory_ExcludesArchivedByDefault(t *testing.T) {
+	s := newTestStore(t)
+
+	bucketID := "memory:user:u2:notes"
+	saved, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u2",
+		Namespace: "notes",
+		Content:   "archivable memory",
+		Importance: 0.1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force-archive it.
+	if _, err := s.ArchiveWeakMemories(bucketID, ArchiveOptions{
+		StrengthThreshold: 1.0, // everything below 1.0 ... but fresh mem is ~0.46
+		MaxIdle:           0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = saved
+
+	// Default: archived hidden.
+	resp, err := s.SearchMemory(types.MemorySearchRequest{
+		Query:     "",
+		UserID:    "u2",
+		Namespace: "notes",
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 0 {
+		t.Fatalf("expected archived memory hidden by default, got %d results", len(resp.Results))
+	}
+
+	// IncludeArchived: archive visible again.
+	resp2, err := s.SearchMemory(types.MemorySearchRequest{
+		Query:           "",
+		UserID:          "u2",
+		Namespace:       "notes",
+		TopK:            10,
+		IncludeArchived: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.Results) != 1 {
+		t.Fatalf("expected archived memory visible with IncludeArchived, got %d results", len(resp2.Results))
+	}
+	if !resp2.Results[0].Memory.Archived {
+		t.Errorf("expected returned memory to be flagged Archived")
+	}
+}
+
+// TestSearchMemory_EmptyQueryRanksStrongerFirst verifies the empty-query listing
+// ranks by strength: a freshly-reviewed memory outranks a stale one.
+func TestSearchMemory_EmptyQueryRanksStrongerFirst(t *testing.T) {
+	s := newTestStore(t)
+
+	bucketID := "memory:user:u3:diary"
+	stale, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u3",
+		Namespace: "diary",
+		Content:   "stale memory",
+		Importance: 0.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := s.SaveMemory(types.MemorySaveRequest{
+		UserID:    "u3",
+		Namespace: "diary",
+		Content:   "fresh memory",
+		Importance: 0.5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Review the "fresh" one many times so it outranks by strength.
+	for i := 0; i < 10; i++ {
+		if err := s.TouchMemory(bucketID, fresh.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stale
+
+	resp, err := s.SearchMemory(types.MemorySearchRequest{
+		Query:     "",
+		UserID:    "u3",
+		Namespace: "diary",
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(resp.Results))
+	}
+	if resp.Results[0].Memory.ID != fresh.ID {
+		t.Errorf("expected freshly-reviewed memory first, got %q", resp.Results[0].Memory.ID)
+	}
+}

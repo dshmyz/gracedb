@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"math"
 	"time"
 )
 
@@ -27,6 +28,69 @@ type MemoryRecord struct {
 	ExpiresAt  *time.Time     `json:"expires_at,omitempty"`
 	CreatedAt  time.Time      `json:"created_at,omitempty"`
 	UpdatedAt  time.Time      `json:"updated_at,omitempty"`
+	// AccessCount counts how many times this memory has been accessed (reviewed).
+	AccessCount uint64 `json:"access_count,omitzero"`
+	// LastAccessAt is the most recent access time; nil means never accessed.
+	LastAccessAt *time.Time `json:"last_access_at,omitempty"`
+	// Archived marks a weak, long-idle memory that is hidden from default search.
+	Archived bool `json:"archived,omitempty"`
+}
+
+// MemoryStrength constants tuning the Strength curve. Exported so callers can
+// document or override curve parameters, mirroring the Ebbinghaus forgetting
+// curve: strength decays exponentially with time since last review, and each
+// review lifts the memory's effective familiarity.
+const (
+	// MemoryStrengthBaseMin is the strength of a zero-importance, unreviewed,
+	// never-decayed memory.
+	MemoryStrengthBaseMin = 0.4
+	// MemoryStrengthAccessSaturation is the denominator K in the familiarity
+	// term AccessCount/(AccessCount+K); larger K means more reviews needed to
+	// approach peak familiarity.
+	MemoryStrengthAccessSaturation = 3.0
+	// MemoryStrengthDecayHalfLife is the time after which an unreviewed memory
+	// loses half its remaining strength.
+	MemoryStrengthDecayHalfLife = 7 * 24 * time.Hour
+)
+
+// Strength computes this memory's current strength (in [0,1]) as of now.
+// It blends initial importance with review reinforcement (AccessCount) and an
+// exponential Ebbinghaus-style decay from the time since the last review
+// (LastAccessAt, falling back to CreatedAt). now is caller-supplied so tests
+// and callers can compute deterministically.
+func (m *MemoryRecord) Strength(now time.Time) float64 {
+	imp := m.Importance
+	if imp < 0 {
+		imp = 0
+	}
+	if imp > 1 {
+		imp = 1
+	}
+	base := MemoryStrengthBaseMin + (1.0-MemoryStrengthBaseMin)*imp // [0.4, 1.0]
+
+	// Reference time: last review, or creation if never reviewed.
+	last := m.CreatedAt
+	if m.LastAccessAt != nil {
+		last = *m.LastAccessAt
+	}
+	idle := now.Sub(last)
+	if idle < 0 {
+		idle = 0
+	}
+
+	// Familiarity grows with review count, saturating near AccessSaturation.
+	fam := float64(m.AccessCount)
+	familiarity := 1.0 + fam/(fam+MemoryStrengthAccessSaturation)
+
+	// Ebbinghaus decay: exp(-t/τ), τ normalized so decay half-life matches the
+	// constant (decay = 0.5 at t == half-life).
+	decay := math.Exp(-float64(idle) / (float64(MemoryStrengthDecayHalfLife) / math.Ln2))
+
+	s := base * familiarity * decay
+	if s > 1 {
+		s = 1
+	}
+	return s
 }
 
 // MemorySaveRequest stores a memory in a memory bucket.
@@ -72,6 +136,9 @@ type MemorySearchRequest struct {
 	// RecencyHalfLife controls how quickly recency score decays. Zero uses the
 	// store default.
 	RecencyHalfLife time.Duration
+	// IncludeArchived includes archived (forgotten) memories in results.
+	// Default false hides them.
+	IncludeArchived bool
 	// Context carries a deadline/cancellation for memory search. If nil,
 	// context.Background() is used.
 	Context context.Context
@@ -84,6 +151,7 @@ type MemorySearchHit struct {
 	FinalScore      float64      `json:"final_score"`
 	SemanticScore   float64      `json:"semantic_score,omitempty"`
 	LexicalScore    float64      `json:"lexical_score,omitempty"`
+	StrengthScore   float64      `json:"strength_score,omitempty"`
 	ImportanceScore float64      `json:"importance_score,omitempty"`
 	RecencyScore    float64      `json:"recency_score,omitempty"`
 }
