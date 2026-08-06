@@ -311,7 +311,9 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 
 	hasLexicalQuery := strings.TrimSpace(req.Query) != ""
 	if !hasLexicalQuery && len(req.QueryVector) == 0 {
-		return &types.MemorySearchResponse{Query: req.Query}, nil
+		// No query signal: list the bucket's memories (newest first) instead of
+		// returning nothing. This backs flows like ListDiaryEntries.
+		return s.listBucketMemories(req, bucketID)
 	}
 
 	ctx := req.Context
@@ -418,6 +420,78 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 		Query:   req.Query,
 		Results: results,
 	}, nil
+}
+
+// listBucketMemories lists all non-expired memories in a bucket, newest first.
+// It is used when SearchMemory is called with no query and no query vector, so
+// "list everything" flows (e.g. ListDiaryEntries) work instead of returning
+// nothing. Each hit is scored by recency (and importance) so results are still
+// ordered deterministically.
+func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID string) (*types.MemorySearchResponse, error) {
+	memIDs, err := s.scanBucketMemoryIDs(bucketID)
+	if err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		record *types.MemoryRecord
+		score  float64
+	}
+	now := time.Now()
+	halfLife := memoryRecencyHalfLife(req)
+	weights := memorySearchWeights(req)
+
+	cands := make([]candidate, 0, len(memIDs))
+	for _, id := range memIDs {
+		var rec *types.MemoryRecord
+		err := s.View(func(txn *badger.Txn) error {
+			var err error
+			rec, err = s.loadMemory(txn, id)
+			return err
+		})
+		if err != nil || rec == nil || memoryExpired(rec) {
+			continue
+		}
+		score := clamp01(rec.Importance)*weights.importance +
+			memoryRecencyScore(rec, now, halfLife)*weights.recency
+		cands = append(cands, candidate{record: rec, score: score})
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		return cands[i].score > cands[j].score
+	})
+	if len(cands) > req.TopK {
+		cands = cands[:req.TopK]
+	}
+
+	results := make([]types.MemorySearchHit, 0, len(cands))
+	for _, c := range cands {
+		results = append(results, types.MemorySearchHit{
+			Memory:     *c.record,
+			Score:      c.score,
+			FinalScore: c.score,
+		})
+	}
+	return &types.MemorySearchResponse{Query: req.Query, Results: results}, nil
+}
+
+// scanBucketMemoryIDs returns the memory IDs stored under the given bucket
+// prefix, keyed as "mem:<bucketID>:<memoryID>".
+func (s *BadgerStore) scanBucketMemoryIDs(bucketID string) ([]string, error) {
+	var ids []string
+	prefix := []byte(fmt.Sprintf("%s%s:", memPrefix, bucketID))
+	err := s.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			key := it.Item().Key()
+			ids = append(ids, string(key[len(prefix):]))
+		}
+		return nil
+	})
+	return ids, err
 }
 
 func (s *BadgerStore) loadMemory(txn *badger.Txn, memoryID string) (*types.MemoryRecord, error) {
