@@ -25,6 +25,29 @@ func newTestStore(t *testing.T) *BadgerStore {
 	return s
 }
 
+// newTestStoreCfg builds a test store whose Config has been customized by
+// mutate before the store opens.
+func newTestStoreCfg(t *testing.T, mutate func(*types.Config)) *BadgerStore {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gracedb-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	cfg := types.DefaultConfig()
+	cfg.Path = dir
+	if mutate != nil {
+		mutate(cfg)
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 func TestCreateCollection(t *testing.T) {
 	s := newTestStore(t)
 

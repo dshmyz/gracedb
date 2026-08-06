@@ -23,6 +23,10 @@ type BadgerStore struct {
 	idxType       string   // "hnsw" / "ivf" / "flat" / "lsh"
 	idxTypes      []string // multi-index types
 
+	// strengthCfg tunes the memory strength (forgetting) curve for store-level
+	// scoring. nil means the default curve.
+	strengthCfg *types.StrengthConfig
+
 	// Graceful shutdown
 	closeMu sync.RWMutex
 	closed  bool
@@ -59,6 +63,7 @@ func New(cfg *types.Config) (*BadgerStore, error) {
 		memoryIndexes: make(map[string]index.Index),
 		idxType:       idxType,
 		idxTypes:      cfg.IndexTypes,
+		strengthCfg:   cfg.StrengthConfig,
 	}, nil
 }
 

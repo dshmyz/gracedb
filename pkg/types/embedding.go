@@ -106,6 +106,9 @@ type Config struct {
 	// SlowQueryThreshold logs a warning when a search takes longer than this.
 	// Zero disables slow query detection.
 	SlowQueryThreshold time.Duration
+	// StrengthConfig tunes the memory strength (forgetting) curve. Nil uses the
+	// defaults; per-memory DecayHalfLife still overrides at the record level.
+	StrengthConfig *StrengthConfig
 }
 
 // HNSWConfig holds HNSW index parameters.

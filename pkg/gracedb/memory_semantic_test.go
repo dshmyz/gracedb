@@ -451,4 +451,53 @@ func TestDB_DeleteMemory_SemanticIndexSurvivesReopen(t *testing.T) {
 	}
 }
 
+// TestDB_MemoryStrengthConfigOption verifies the WithMemoryStrengthConfig DB
+// option flows through to memory scoring: a short decay half-life makes an
+// otherwise-identical memory score far weaker than under the default curve.
+func TestDB_MemoryStrengthConfigOption(t *testing.T) {
+	defDB := testDB(t)
+	defRec, err := defDB.SaveMemory(types.MemorySaveRequest{
+		UserID: "u", Namespace: "ns", Content: "same memory", Importance: 0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fastDB := testDB(t, WithMemoryStrengthConfig(&types.StrengthConfig{
+		DecayHalfLife: time.Nanosecond,
+	}))
+	fastRec, err := fastDB.SaveMemory(types.MemorySaveRequest{
+		UserID: "u", Namespace: "ns", Content: "same memory", Importance: 0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defScore := memoryStrengthScore(t, defDB, defRec.ID)
+	fastScore := memoryStrengthScore(t, fastDB, fastRec.ID)
+	if fastScore >= defScore {
+		t.Errorf("short half-life should reduce strength score through the DB option, fast=%v default=%v",
+			fastScore, defScore)
+	}
+}
+
+// memoryStrengthScore returns the StrengthScore assigned to id by an empty-query
+// memory search.
+func memoryStrengthScore(t *testing.T, db *DB, id string) float64 {
+	t.Helper()
+	resp, err := db.SearchMemory(types.MemorySearchRequest{
+		Query: "", Scope: types.MemoryScopeUser, UserID: "u", Namespace: "ns", TopK: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range resp.Results {
+		if hit.Memory.ID == id {
+			return hit.StrengthScore
+		}
+	}
+	t.Fatalf("memory %s not found in results", id)
+	return 0
+}
+
 var _ types.Embedder = topicEmbedder{}

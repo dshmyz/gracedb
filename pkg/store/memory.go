@@ -384,7 +384,7 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 			continue
 		}
 		recencyScore := memoryRecencyScore(rec, now, memoryRecencyHalfLife(req))
-		score.strengthScore = rec.Strength(now)
+		score.strengthScore = rec.StrengthWith(now, s.strengthCfg)
 		score.importanceScore = clamp01(rec.Importance)
 		score.recencyScore = recencyScore
 		score.finalScore = score.semanticScore*weights.semantic +
@@ -441,8 +441,9 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 	}
 
 	type candidate struct {
-		record *types.MemoryRecord
-		score  float64
+		record   *types.MemoryRecord
+		strength float64
+		score    float64
 	}
 	now := time.Now()
 	halfLife := memoryRecencyHalfLife(req)
@@ -462,10 +463,10 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 		if rec.Archived && !req.IncludeArchived {
 			continue
 		}
-		strength := rec.Strength(now)
+		strength := rec.StrengthWith(now, s.strengthCfg)
 		recency := memoryRecencyScore(rec, now, halfLife)
 		score := strength*weights.importance + recency*weights.recency
-		cands = append(cands, candidate{record: rec, score: score})
+		cands = append(cands, candidate{record: rec, strength: strength, score: score})
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {
@@ -478,9 +479,10 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 	results := make([]types.MemorySearchHit, 0, len(cands))
 	for _, c := range cands {
 		results = append(results, types.MemorySearchHit{
-			Memory:     *c.record,
-			Score:      c.score,
-			FinalScore: c.score,
+			Memory:        *c.record,
+			Score:         c.score,
+			FinalScore:    c.score,
+			StrengthScore: c.strength,
 		})
 	}
 	return &types.MemorySearchResponse{Query: req.Query, Results: results}, nil
@@ -1217,7 +1219,7 @@ func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) 
 		if rec.Archived { // already archived
 			continue
 		}
-		if rec.Strength(now) >= threshold {
+		if rec.StrengthWith(now, s.strengthCfg) >= threshold {
 			continue // strong enough to keep
 		}
 		idle := now.Sub(rec.CreatedAt)

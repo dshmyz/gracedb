@@ -34,6 +34,54 @@ type MemoryRecord struct {
 	LastAccessAt *time.Time `json:"last_access_at,omitempty"`
 	// Archived marks a weak, long-idle memory that is hidden from default search.
 	Archived bool `json:"archived,omitempty"`
+	// DecayHalfLife, when > 0, overrides the strength curve's forgetting half-life
+	// for this specific memory. Zero means use the default (or DB config).
+	DecayHalfLife time.Duration `json:"decay_half_life,omitempty"`
+}
+
+// StrengthConfig tunes the memory strength (Ebbinghaus forgetting) curve.
+// A nil *StrengthConfig means "use the defaults". Zero fields fall back to the
+// default values, so callers only set the parameters they want to override.
+type StrengthConfig struct {
+	// BaseMin is the strength of a zero-importance, unreviewed, never-decayed
+	// memory; must be in (0, 1).
+	BaseMin float64
+	// AccessSaturation is K in familiarity = 1 + N/(N+K); larger K means more
+	// reviews to approach peak familiarity.
+	AccessSaturation float64
+	// DecayHalfLife is the time after which an unreviewed memory loses half its
+	// remaining strength.
+	DecayHalfLife time.Duration
+}
+
+var strengthDefault = StrengthConfig{
+	BaseMin:          MemoryStrengthBaseMin,
+	AccessSaturation: MemoryStrengthAccessSaturation,
+	DecayHalfLife:    MemoryStrengthDecayHalfLife,
+}
+
+// MemStrengthDefault returns the default strength curve configuration.
+func MemStrengthDefault() *StrengthConfig {
+	c := strengthDefault
+	return &c
+}
+
+// resolveStrengthConfig fills zero fields of cfg with defaults; a nil cfg yields
+// the defaults outright. It does not consider any per-record override.
+func resolveStrengthConfig(cfg *StrengthConfig) StrengthConfig {
+	c := strengthDefault
+	if cfg != nil {
+		if cfg.BaseMin != 0 {
+			c.BaseMin = cfg.BaseMin
+		}
+		if cfg.AccessSaturation != 0 {
+			c.AccessSaturation = cfg.AccessSaturation
+		}
+		if cfg.DecayHalfLife != 0 {
+			c.DecayHalfLife = cfg.DecayHalfLife
+		}
+	}
+	return c
 }
 
 // MemoryStrength constants tuning the Strength curve. Exported so callers can
@@ -53,12 +101,25 @@ const (
 	MemoryStrengthDecayHalfLife = 7 * 24 * time.Hour
 )
 
-// Strength computes this memory's current strength (in [0,1]) as of now.
+// Strength computes this memory's current strength (in [0,1]) as of now,
+// using the default strength curve.
 // It blends initial importance with review reinforcement (AccessCount) and an
 // exponential Ebbinghaus-style decay from the time since the last review
 // (LastAccessAt, falling back to CreatedAt). now is caller-supplied so tests
 // and callers can compute deterministically.
 func (m *MemoryRecord) Strength(now time.Time) float64 {
+	return m.StrengthWith(now, nil)
+}
+
+// StrengthWith is Strength parameterized by a StrengthConfig. A nil cfg uses the
+// default curve; per-record DecayHalfLife on the memory itself takes precedence
+// over the config's half-life when both are set.
+func (m *MemoryRecord) StrengthWith(now time.Time, cfg *StrengthConfig) float64 {
+	sc := resolveStrengthConfig(cfg)
+	if m.DecayHalfLife > 0 {
+		sc.DecayHalfLife = m.DecayHalfLife
+	}
+
 	imp := m.Importance
 	if imp < 0 {
 		imp = 0
@@ -66,7 +127,7 @@ func (m *MemoryRecord) Strength(now time.Time) float64 {
 	if imp > 1 {
 		imp = 1
 	}
-	base := MemoryStrengthBaseMin + (1.0-MemoryStrengthBaseMin)*imp // [0.4, 1.0]
+	base := sc.BaseMin + (1.0-sc.BaseMin)*imp // [BaseMin, 1.0]
 
 	// Reference time: last review, or creation if never reviewed.
 	last := m.CreatedAt
@@ -80,11 +141,11 @@ func (m *MemoryRecord) Strength(now time.Time) float64 {
 
 	// Familiarity grows with review count, saturating near AccessSaturation.
 	fam := float64(m.AccessCount)
-	familiarity := 1.0 + fam/(fam+MemoryStrengthAccessSaturation)
+	familiarity := 1.0 + fam/(fam+sc.AccessSaturation)
 
 	// Ebbinghaus decay: exp(-t/τ), τ normalized so decay half-life matches the
-	// constant (decay = 0.5 at t == half-life).
-	decay := math.Exp(-float64(idle) / (float64(MemoryStrengthDecayHalfLife) / math.Ln2))
+	// configured value (decay = 0.5 at t == half-life).
+	decay := math.Exp(-float64(idle) / (float64(sc.DecayHalfLife) / math.Ln2))
 
 	s := base * familiarity * decay
 	if s > 1 {

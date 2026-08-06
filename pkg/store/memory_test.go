@@ -314,3 +314,54 @@ func TestSearchMemory_EmptyQueryRanksStrongerFirst(t *testing.T) {
 		t.Errorf("expected freshly-reviewed memory first, got %q", resp.Results[0].Memory.ID)
 	}
 }
+
+// TestSearchMemory_StrengthConfigTakesEffect verifies a store configured with a
+// very short decay half-life scores the same freshly-saved memory far weaker
+// than a default store, proving the DB strength config flows into search scoring.
+func TestSearchMemory_StrengthConfigTakesEffect(t *testing.T) {
+	// Default store: 7-day half-life, a just-saved memory barely decays.
+	defStore := newTestStore(t)
+	defRec, err := defStore.SaveMemory(types.MemorySaveRequest{
+		UserID: "u", Namespace: "ns", Content: "same memory", Importance: 0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom store: 1ns half-life, so even a moment's idle crushes strength.
+	fastStore := newTestStoreCfg(t, func(c *types.Config) {
+		c.StrengthConfig = &types.StrengthConfig{DecayHalfLife: time.Nanosecond}
+	})
+	fastRec, err := fastStore.SaveMemory(types.MemorySaveRequest{
+		UserID: "u", Namespace: "ns", Content: "same memory", Importance: 0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defScore := searchStrengthScore(t, defStore, defRec.ID)
+	fastScore := searchStrengthScore(t, fastStore, fastRec.ID)
+	if fastScore >= defScore {
+		t.Errorf("short half-life should reduce strength score, fast=%v default=%v",
+			fastScore, defScore)
+	}
+}
+
+// searchStrengthScore returns the StrengthScore assigned to id by an empty-query
+// memory search.
+func searchStrengthScore(t *testing.T, s *BadgerStore, id string) float64 {
+	t.Helper()
+	resp, err := s.SearchMemory(types.MemorySearchRequest{
+		Query: "", UserID: "u", Namespace: "ns", TopK: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hit := range resp.Results {
+		if hit.Memory.ID == id {
+			return hit.StrengthScore
+		}
+	}
+	t.Fatalf("memory %s not found in search results", id)
+	return 0
+}

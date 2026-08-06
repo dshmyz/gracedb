@@ -51,6 +51,15 @@ func WithEmbedder(e types.Embedder) Option {
 	}
 }
 
+// WithMemoryStrengthConfig tunes the memory strength (forgetting) curve used for
+// memory scoring. Passing nil restores the default curve; per-memory
+// DecayHalfLife still overrides at the record level.
+func WithMemoryStrengthConfig(sc *types.StrengthConfig) Option {
+	return func(c *types.Config) {
+		c.StrengthConfig = sc
+	}
+}
+
 // WithTTLInterval sets the background memory cleanup interval.
 // Zero disables automatic cleanup.
 func WithTTLInterval(d time.Duration) Option {
