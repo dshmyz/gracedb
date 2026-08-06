@@ -186,5 +186,19 @@ func (db *DB) RebuildIndex(collectionName string) error {
 	return db.store_.RebuildVectorIndex(collectionName)
 }
 
+// RebuildFTSIndex rebuilds a collection's lexical (FTS) inverted index from stored
+// content, mirroring RebuildIndex for the text-search counterpart. Other
+// collections' indexes are untouched.
+func (db *DB) RebuildFTSIndex(collectionName string) error {
+	return db.store_.RebuildFTSIndex(collectionName)
+}
+
+// RebuildMemoryFTSIndex rebuilds a memory bucket's lexical (FTS) inverted index
+// from stored content. The bucketID uses the "memory:<scope>:<user>:<namespace>"
+// form (e.g. "memory:user:u1:diary"). Other buckets' indexes are untouched.
+func (db *DB) RebuildMemoryFTSIndex(bucketID string) error {
+	return db.store_.RebuildMemoryFTSIndex(bucketID)
+}
+
 // Compile-time check that BadgerStore implements Store.
 var _ store.Store = (*store.BadgerStore)(nil)

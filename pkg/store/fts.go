@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -173,29 +174,106 @@ func tokenizeGSE(content string) []string {
 // Stores token count as value for BM25 TF scoring.
 func (s *BadgerStore) IndexFTS(collectionID, embID, content string) error {
 	return s.Update(func(txn *badger.Txn) error {
-		// Count from raw gse output before deduplication, then expand synonyms.
-		rawCounts := countRawTokens(content)
-
-		// Expand: for each raw token, add its synonym count to the canonical form.
-		counts := make(map[string]int)
-		for token, count := range rawCounts {
-			syns := expandSynonyms(token)
-			for _, syn := range syns {
-				counts[syn] += count
-			}
-		}
-
-		for term, count := range counts {
-			key := []byte(ftsPrefix + term + ":" + collectionID + ":" + embID)
-			if count > 255 {
-				count = 255
-			}
-			if err := txn.Set(key, []byte{byte(count)}); err != nil {
-				return err
-			}
-		}
-		return nil
+		return indexFTSTxn(txn, collectionID, embID, content)
 	})
+}
+
+// indexFTSTxn writes the inverted index for one embedding inside an existing
+// transaction. It is shared by IndexFTS and RebuildFTSIndex.
+func indexFTSTxn(txn *badger.Txn, collectionID, embID, content string) error {
+	// Count from raw gse output before deduplication, then expand synonyms.
+	rawCounts := countRawTokens(content)
+
+	// Expand: for each raw token, add its synonym count to the canonical form.
+	counts := make(map[string]int)
+	for token, count := range rawCounts {
+		syns := expandSynonyms(token)
+		for _, syn := range syns {
+			counts[syn] += count
+		}
+	}
+
+	for term, count := range counts {
+		key := []byte(ftsPrefix + term + ":" + collectionID + ":" + embID)
+		if count > 255 {
+			count = 255
+		}
+		if err := txn.Set(key, []byte{byte(count)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RebuildFTSIndex rebuilds a collection's inverted (fts:) index from stored
+// content, deleting any stale fts: keys first. This mirrors RebuildVectorIndex
+// for the lexical counterpart and is useful after restoring from backup or
+// recovering from index corruption. Other collections' indexes are untouched.
+func (s *BadgerStore) RebuildFTSIndex(collectionName string) error {
+	coll, err := s.GetCollection(collectionName)
+	if err != nil {
+		return err
+	}
+	return s.Update(func(txn *badger.Txn) error {
+		if err := deleteCollectionFTSTxn(txn, coll.ID); err != nil {
+			return err
+		}
+		return reindexCollectionFTSTxn(txn, coll.ID)
+	})
+}
+
+// deleteCollectionFTSTxn removes every fts: key belonging to a collection.
+func deleteCollectionFTSTxn(txn *badger.Txn, collectionID string) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = []byte(ftsPrefix)
+	it := txn.NewIterator(opts)
+	defer it.Close()
+
+	var keys [][]byte
+	marker := ":" + collectionID + ":"
+	for it.Rewind(); it.Valid(); it.Next() {
+		key := it.Item().Key()
+		if strings.Contains(string(key), marker) {
+			c := make([]byte, len(key))
+			copy(c, key)
+			keys = append(keys, c)
+		}
+	}
+	for _, k := range keys {
+		if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
+			return err
+		}
+	}
+	return nil
+}
+
+// reindexCollectionFTSTxn re-builds fts entries for every embedding in a
+// collection from its stored content.
+func reindexCollectionFTSTxn(txn *badger.Txn, collectionID string) error {
+	prefix := []byte(fmt.Sprintf("%s%s:", embContPrefix, collectionID))
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	it := txn.NewIterator(opts)
+	defer it.Close()
+
+	for it.Rewind(); it.Valid(); it.Next() {
+		key := it.Item().Key()
+		embID := string(key[len(prefix):])
+		var content string
+		if err := it.Item().Value(func(val []byte) error {
+			content = string(cloneBytes(val))
+			return nil
+		}); err != nil {
+			return err
+		}
+		if content == "" {
+			continue
+		}
+		if err := indexFTSTxn(txn, collectionID, embID, content); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // countRawTokens counts token occurrences from gse output (no dedup, no synonym).

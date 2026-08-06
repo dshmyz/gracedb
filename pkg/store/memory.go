@@ -505,6 +505,69 @@ func (s *BadgerStore) scanBucketMemoryIDs(bucketID string) ([]string, error) {
 	return ids, err
 }
 
+// RebuildMemoryFTSIndex rebuilds a memory bucket's inverted (mem:fts:) index
+// from stored content, deleting stale keys first. Memory FTS uses its own
+// mem:fts: prefix namespace, separate from collection fts:, so this cannot be
+// served by RebuildFTSIndex. It mirrors that method for the memory domain.
+func (s *BadgerStore) RebuildMemoryFTSIndex(bucketID string) error {
+	return s.Update(func(txn *badger.Txn) error {
+		if err := deleteBucketMemoryFTSTxn(txn, bucketID); err != nil {
+			return err
+		}
+
+		// Rebuild from stored content keys.
+		prefix := []byte(fmt.Sprintf("%s%s:", memContPrefix, bucketID))
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+
+		for it.Rewind(); it.Valid(); it.Next() {
+			key := it.Item().Key()
+			memoryID := string(key[len(prefix):])
+			var content string
+			if err := it.Item().Value(func(val []byte) error {
+				content = string(cloneBytes(val))
+				return nil
+			}); err != nil {
+				return err
+			}
+			if content == "" {
+				continue
+			}
+			if err := indexMemoryFTSTxn(txn, bucketID, memoryID, content); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// deleteBucketMemoryFTSTxn removes every mem:fts: key belonging to a bucket.
+func deleteBucketMemoryFTSTxn(txn *badger.Txn, bucketID string) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = []byte(memFTSPrefix)
+	it := txn.NewIterator(opts)
+	defer it.Close()
+
+	var keys [][]byte
+	marker := ":" + bucketID + ":"
+	for it.Rewind(); it.Valid(); it.Next() {
+		key := it.Item().Key()
+		if strings.Contains(string(key), marker) {
+			c := make([]byte, len(key))
+			copy(c, key)
+			keys = append(keys, c)
+		}
+	}
+	for _, k := range keys {
+		if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *BadgerStore) loadMemory(txn *badger.Txn, memoryID string) (*types.MemoryRecord, error) {
 	// Look up bucket ID via index.
 	idxKey := []byte(fmt.Sprintf("mem:idx:%s", memoryID))
