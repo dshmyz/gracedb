@@ -2,6 +2,7 @@ package memoryflow
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -120,6 +121,17 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 		mergedContent := mergeContents(main, subs)
 		mergedMeta := mergeMetadata(main, subs)
 
+		// Record the back-link on the main memory: every sub-memory absorbed now
+		// (plus any from earlier consolidations) so provenance survives both soft
+		// and hard merges.
+		subIDs := make([]string, 0, len(subs))
+		for _, sub := range subs {
+			if sub.ID != main.ID {
+				subIDs = append(subIDs, sub.ID)
+			}
+		}
+		mergedMeta["merged_from"] = appendMergedFrom(existingMergedFrom(main.Metadata), subIDs)
+
 		contentPtr := mergedContent
 		if _, err := s.db.UpdateMemory(types.MemoryUpdateRequest{
 			MemoryID: main.ID,
@@ -175,7 +187,10 @@ func mergeContents(main *types.MemoryRecord, subs []*types.MemoryRecord) string 
 }
 
 // mergeMetadata unions the main memory's metadata with each sub-memory's
-// metadata; keys already present on the main memory win.
+// metadata; keys already present on the main memory win. The sub-memories'
+// merged_into links are deliberately excluded so a main memory never inherits a
+// link that claims it is a sub-memory of one of its own members (which would
+// create a cycle).
 func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[string]any {
 	out := make(map[string]any)
 	for k, v := range main.Metadata {
@@ -183,6 +198,9 @@ func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[str
 	}
 	for _, sub := range subs {
 		for k, v := range sub.Metadata {
+			if k == "merged_into" {
+				continue
+			}
 			if _, exists := out[k]; !exists {
 				out[k] = v
 			}
@@ -190,4 +208,108 @@ func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[str
 	}
 	out["consolidated"] = true
 	return out
+}
+
+// existingMergedFrom returns the merged_from list recorded in a memory's
+// metadata, or nil.
+func existingMergedFrom(meta map[string]any) []string {
+	v, ok := meta["merged_from"]
+	if !ok {
+		return nil
+	}
+	list, ok := v.([]string)
+	if !ok {
+		return nil
+	}
+	return list
+}
+
+// appendMergedFrom returns base with additions appended, order-preserving and
+// deduplicated.
+func appendMergedFrom(base, additions []string) []string {
+	seen := make(map[string]bool, len(base)+len(additions))
+	out := make([]string, 0, len(base)+len(additions))
+	for _, id := range base {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range additions {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// mergedIntoID returns the parent memory ID when a memory was a sub-memory of a
+// consolidation.
+func mergedIntoID(meta map[string]any) (string, bool) {
+	v, ok := meta["merged_into"]
+	if !ok {
+		return "", false
+	}
+	id, ok := v.(string)
+	return id, id != "" && ok
+}
+
+// ConsolidationTrace returns the transitive consolidation chain from memoryID.
+// Root is the top-most memory that nothing else merged_into; Members are every
+// memory transitively absorbed beneath it. Querying the root or any of its
+// members resolves to the same full chain. It returns (nil, nil) for a
+// standalone memory, or when memoryID does not exist.
+func (s *Service) ConsolidationTrace(ctx context.Context, memoryID string) (*ConsolidationTraceResult, error) {
+	cur, err := s.db.GetMemory(memoryID)
+	if err != nil {
+		if errors.Is(err, types.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// Climb merged_into links up to the root, guarding against cycles.
+	root := cur
+	visitedUp := map[string]bool{memoryID: true}
+	for {
+		parentID, ok := mergedIntoID(root.Metadata)
+		if !ok || visitedUp[parentID] {
+			break
+		}
+		parent, err := s.db.GetMemory(parentID)
+		if err != nil {
+			break
+		}
+		visitedUp[parentID] = true
+		root = parent
+	}
+
+	// A standalone memory (root with no absorbed members).
+	if root.ID == memoryID && len(existingMergedFrom(root.Metadata)) == 0 {
+		return &ConsolidationTraceResult{Root: root}, nil
+	}
+
+	// BFS over merged_from to collect all transitively absorbed members.
+	var members []*types.MemoryRecord
+	seen := map[string]bool{root.ID: true}
+	queue := append([]string{}, existingMergedFrom(root.Metadata)...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		m, err := s.db.GetMemory(id)
+		if err != nil {
+			continue // hard-merged and deleted; its ID stays in provenance
+		}
+		members = append(members, m)
+		queue = append(queue, existingMergedFrom(m.Metadata)...)
+	}
+
+	return &ConsolidationTraceResult{Root: root, Members: members}, nil
 }

@@ -215,3 +215,13 @@ type RetrievalDecision struct {
 	EffectiveMode string `json:"effective_mode"`
 	Reason        string `json:"reason"`
 }
+
+// ConsolidationTraceResult is the transitive closure of a consolidation chain.
+type ConsolidationTraceResult struct {
+	// Root is the top-most memory reachable from the queried memory (the one no
+	// other memory has merged_into). It is nil for a standalone memory.
+	Root *types.MemoryRecord
+	// Members are every memory transitively absorbed underneath Root, including
+	// the queried memory itself when it is a member rather than the root.
+	Members []*types.MemoryRecord
+}

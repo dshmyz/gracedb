@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/dshmyz/gracedb/pkg/types"
 )
@@ -27,6 +28,7 @@ func (f *fakeDB) SaveMemory(req types.MemorySaveRequest) (*types.MemoryRecord, e
 		ID:         id,
 		UserID:     req.UserID,
 		Namespace:  req.Namespace,
+		CreatedAt:  time.Now(), // mirror the real store, which stamps creation
 		Content:    req.Content,
 		Vector:     req.Vector,
 		Metadata:   req.Metadata,
@@ -133,8 +135,8 @@ func TestConsolidateMemories_SoftKeepsSubmemories(t *testing.T) {
 	db := newFakeDB()
 	svc := New(db, nil, nil)
 
-	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "a1", UserID: "u", Namespace: "ns", Content: "like cats", Vector: vec1a})
-	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "a2", UserID: "u", Namespace: "ns", Content: "I love cats", Vector: vec1b})
+	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "a1", UserID: "u", Namespace: "ns", Content: "like cats", Vector: vec1a, Importance: 0.7})
+	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "a2", UserID: "u", Namespace: "ns", Content: "I love cats", Vector: vec1b, Importance: 0.3})
 
 	_, err := svc.ConsolidateMemories(context.Background(), "u", "ns", ConsolidateOptions{
 		SimilarityThreshold: 0.9,
@@ -146,6 +148,7 @@ func TestConsolidateMemories_SoftKeepsSubmemories(t *testing.T) {
 	}
 
 	// Soft merge: both originals remain; the sub-memory is linked to the main one.
+	// a1 has the higher importance so it is the main memory.
 	if len(db.records) != 2 {
 		t.Fatalf("soft merge should keep both memories, got %d records", len(db.records))
 	}
@@ -153,6 +156,29 @@ func TestConsolidateMemories_SoftKeepsSubmemories(t *testing.T) {
 	if sub.Metadata["merged_into"] != "a1" {
 		t.Errorf("sub-memory a2 should be flagged merged_into=a1, got %v", sub.Metadata["merged_into"])
 	}
+	// The main memory keeps a back-link to every sub-memory it absorbed.
+	main := db.records["a1"]
+	if !hasMergedFrom(main.Metadata, "a2") {
+		t.Errorf("main memory a1 should record merged_from=[a2], got %v", main.Metadata["merged_from"])
+	}
+}
+
+// hasMergedFrom reports whether the metadata's merged_from list contains id.
+func hasMergedFrom(meta map[string]any, id string) bool {
+	v, ok := meta["merged_from"]
+	if !ok {
+		return false
+	}
+	list, ok := v.([]string)
+	if !ok {
+		return false
+	}
+	for _, s := range list {
+		if s == id {
+			return true
+		}
+	}
+	return false
 }
 
 func TestConsolidateMemories_HardReplacesOriginals(t *testing.T) {
@@ -180,6 +206,11 @@ func TestConsolidateMemories_HardReplacesOriginals(t *testing.T) {
 	}
 	if _, ok := db.records["a2"]; ok {
 		t.Errorf("sub-memory a2 should be removed in hard merge")
+	}
+	// Even in hard merge, the main memory records the absorbed source so the
+	// provenance survives the sub-memory's deletion.
+	if !hasMergedFrom(db.records["a1"].Metadata, "a2") {
+		t.Errorf("main memory a1 should record merged_from=[a2] even in hard merge")
 	}
 }
 
