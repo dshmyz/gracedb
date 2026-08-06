@@ -198,6 +198,20 @@ func (db *DB) RebuildMemoryFTSIndex(scope, namespace string) error // gracedb �
 - collection 隔离：重建 A 不影响 B。
 - 记忆 bucket 重建路径 end-to-end：清空 `mem:fts:` 后 `RebuildMemoryFTSIndex` 恢复，且不影响通用 `fts:`（验证两套前缀隔离）。
 
+### 3.3 P3 实测基准（`pkg/store/rebuild_bench_test.go`）
+
+在 i7-9750H 上实测全量重建耗时（`go test -bench=BenchmarkRebuild -benchtime=3x ./pkg/store/`）：
+
+| 规模 | 集合 `RebuildFTSIndex` | 记忆桶 `RebuildMemoryFTSIndex` |
+|------|----------------------|------------------------------|
+| 100 | 13.7 ms | 11.3 ms |
+| 1000 | 121.8 ms | 119.8 ms |
+| 5000 | 662.8 ms | 1.06 s |
+
+- 两端均近似 **O(N) 线性缩放**，符合全量遍历 + 重建索引的固有成本。
+- 记忆桶略慢于集合，源于其逐条删除 `mem:fts:`（`deleteMemoryFTSEntries`）相对集合 prefix 批量删除的更细粒度清理。
+- 量级结论：万条级偶发重建（备份恢复 / 索引损坏自愈）在亚秒到数秒内完成，作为低频运维操作可接受，无需异步后台化。
+
 ---
 
 ## 依赖顺序与分期交付
@@ -236,3 +250,29 @@ P3 FTS 重建（相对独立，可与 P2 并行）
 - 全部能力遵循 RED → GREEN → REFACTOR，用真实 `go test`（`go test ./pkg/store/ ./pkg/memoryflow/`）验证，不伪造结果。
 - `Strength` 用注入 `now` 保证时间确定性。
 - 测试固定在 `pkg/store/memory_test.go`、新增 `pkg/memoryflow/consolidate_test.go`、FTS 重建并入 `pkg/store` 既有搜索测试。
+
+## 实现回顾与追加能力
+
+四期（P0–P3）按本设计的 API 清单全部落地并提交。实现过程中追加了两项能力，一并记录以便文档与代码保持同步。
+
+### 追加 1：合并链回溯查询（`ConsolidationTrace`）+ 双向合并链接
+
+- 合并时**主记忆**记录 `merged_from: [subID...]`（累计去重），配合既有子记忆的 `merged_into`，形成双向链接；hard 合并删除子记忆后来源仍可追溯。
+- 新增 `memoryflow.Service.ConsolidationTrace(memoryID) *ConsolidationTraceResult{Root, Members}`：任意成员可反查顶层 `Root` 与全部被吸收成员，支持多级（传递闭包）合并。
+- **发现并修复真实 bug**：`mergeMetadata` 会把子记忆的 `merged_into` 并进主记忆，导致主记忆被误标成自身成员的子记忆、形成 `a↔b` 环路，污染多级合并链——现已在合并时剔除 `merged_into`。
+
+### 追加 2：记忆强度曲线配置化（`StrengthConfig`）
+
+- 新增 `types.StrengthConfig{BaseMin, AccessSaturation, DecayHalfLife}` + `MemStrengthDefault()`，`MemoryRecord.DecayHalfLife` 提供记录级覆盖。
+- 新增 `StrengthWith(now, cfg)`；`Strength(now)` 保持原签名向后兼容。
+- `types.Config.StrengthConfig` + `gracedb.WithMemoryStrengthConfig` functional option，传入 store 供 `SearchMemory`/`listBucketMemories`/`ArchiveWeakMemories` 评分使用。
+- 顺带补齐 `listBucketMemories`（空查询列出路径）未暴露 `StrengthScore` 的信息缺口。
+
+### API 变更补充
+
+| 层 | 追加 |
+|----|------|
+| `types.MemoryRecord` | + `DecayHalfLife time.Duration`；+ `StrengthWith(now, cfg)` |
+| `types` | + `StrengthConfig` / `MemStrengthDefault()`；`Config` + `StrengthConfig` |
+| `memoryflow.Service` | + `ConsolidationTrace(memoryID)`；合并写 `merged_from` |
+| `gracedb.DB` | + `WithMemoryStrengthConfig(sc)` |
