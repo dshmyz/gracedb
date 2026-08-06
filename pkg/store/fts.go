@@ -98,6 +98,9 @@ func TokenizeForQuery(query string, opts FTSSearchOptions) []string {
 	if strings.HasPrefix(query, "\"") && strings.HasSuffix(query, "\"") {
 		query = strings.Trim(query, "\"")
 		opts.Phrase = true
+		// A phrase is matched verbatim and in order, so do not expand synonyms
+		// or canonical terms here — return the raw segmented sequence.
+		return tokenizeGSE(query)
 	}
 
 	// Check for prefix mode: ends with *
@@ -265,6 +268,12 @@ type ftsResult struct {
 }
 
 func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts FTSSearchOptions) ([]ftsResult, error) {
+	// A query wrapped in double quotes is always a phrase search, regardless of
+	// whether the caller set opts.Phrase; TokenizeForQuery relies on this too.
+	if strings.HasPrefix(strings.TrimSpace(query), "\"") && strings.HasSuffix(strings.TrimSpace(query), "\"") {
+		opts.Phrase = true
+	}
+
 	tokens := TokenizeForQuery(query, opts)
 	if len(tokens) == 0 {
 		return nil, nil
@@ -424,7 +433,10 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 	return results, nil
 }
 
-// searchPhrase requires all tokens to appear in the same document.
+// searchPhrase requires all tokens to appear adjacent and in order in the
+// document. Candidate documents are found by intersecting the per-term docs,
+// then verified by tokenizing each candidate's content and requiring the
+// phrase tokens to occur as a contiguous run.
 func (s *BadgerStore) searchPhrase(collectionID string, tokens []string) ([]ftsResult, error) {
 	if len(tokens) == 0 {
 		return nil, nil
@@ -457,12 +469,46 @@ func (s *BadgerStore) searchPhrase(collectionID string, tokens []string) ([]ftsR
 
 	results := make([]ftsResult, 0, len(firstScores))
 	for embID, score := range firstScores {
-		results = append(results, ftsResult{embID, score})
+		emb, err := s.GetEmbedding(collectionID, embID, false)
+		if err != nil {
+			continue
+		}
+		if adjacentTokens(emb.Content, tokens) {
+			results = append(results, ftsResult{embID, score})
+		}
 	}
+
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].score > results[j].score
 	})
 	return results, nil
+}
+
+// adjacentTokens reports whether phrase appears as a contiguous subsequence of
+// docContent's segmented tokens, preserving order and adjacency. Both sides are
+// segmented with the same rules (stop words and single chars removed), so a
+// match means the words really occur one after the other.
+func adjacentTokens(docContent string, phrase []string) bool {
+	if len(phrase) == 0 {
+		return true
+	}
+	doc := tokenizeGSE(docContent)
+	if len(doc) < len(phrase) {
+		return false
+	}
+	for i := 0; i+len(phrase) <= len(doc); i++ {
+		match := true
+		for j := range phrase {
+			if doc[i+j] != phrase[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *BadgerStore) getDocScoresForTerm(collectionID, term string) (map[string]float64, error) {
