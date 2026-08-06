@@ -31,6 +31,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 | [架构概述](docs/architecture.md) | 分层架构、数据流、索引体系、扩展点 |
 | [模块说明](docs/modules.md) | 各子包职责、关键类型、依赖关系 |
 | [实施计划](IMPLEMENTATION_PLAN.md) | 分阶段开发路线图 |
+| [记忆系统进阶](docs/advanced-memory.md) | 记忆强度模型、提炼合并、分层唤醒、FTS 重建 |
 
 ## 特性
 

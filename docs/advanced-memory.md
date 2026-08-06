@@ -1,0 +1,215 @@
+# 记忆系统进阶：使用方接入指南
+
+> 适用版本：本指南覆盖记忆系统进阶（记忆强度模型、提炼合并、分层唤醒、索引持久化）的全部对外 API。英文版见 [advanced-memory-en.md](advanced-memory-en.md)。
+
+记忆系统的进阶能力建立在**统一的记忆强度模型**之上：每条记忆按重要性、被翻阅次数、距上次访问 elapsed 时间，实时计算出一个 `[0,1]` 的强度分，并据此驱动遗忘、归档、合并、唤醒排序与检索评分。
+
+![](data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7)
+
+---
+
+## 1. 快速接线
+
+gracedb 的 `DB` 门面完整实现了 `memoryflow.DBInterface`，因此**直接把它传给 `memoryflow.New`** 即可使用全部记忆工作流能力（无需再包一层）。
+
+```go
+import (
+    gdb "github.com/dshmyz/gracedb"
+    "github.com/dshmyz/gracedb/pkg/memoryflow"
+)
+
+db, _ := gdb.Open("./data", gdb.WithEmbedder(myEmbedder))
+
+// 记忆工作流服务：合并、回溯、分层唤醒均通过它使用。
+svc := memoryflow.New(db, nil, nil)
+```
+
+- 第一参数 `DBInterface`，传 `db` 即可。
+- 第二参数 `QueryPlanner`（`nil` 用默认 `DefaultQueryPlanner`）。
+- 第三参数 `SessionExtractor`（`nil` 用默认空提取器；传 `nil` 则不晋升知识）。
+
+---
+
+## 2. 配置记忆强度曲线（遗忘速度）
+
+强度 = 基础分（重要性）× 熟悉度（翻阅次数）× 指数遗忘衰减。默认半衰期 **7 天**，可通过 functional option 调成适合你业务的遗忘速度。
+
+```go
+db, _ := gdb.Open("./data",
+    gdb.WithMemoryStrengthConfig(&types.StrengthConfig{
+        DecayHalfLife:    24 * time.Hour, // 想忘快：1 天；默认 7 天
+        BaseMin:          0.4,            // 零重要性基线（默认 0.4）
+        AccessSaturation: 3.0,            // 熟悉度饱和常数（默认 3.0），越大越难“记牢”
+    }),
+)
+```
+
+**优先级（从高到低）**：
+
+| 优先级 | 来源 | 说明 |
+|--------|------|------|
+| 1 | `MemoryRecord.DecayHalfLife` | 单条记忆级覆盖，>0 时忽略其他 |
+| 2 | `WithMemoryStrengthConfig`（DB 级） | 整个 DB 的默认曲线 |
+| 3 | 内置默认常量 | `MemoryStrengthDecayHalfLife` 等 |
+
+**拿强度分**（自行计算或做排序）：
+
+```go
+strength := rec.Strength(time.Now())             // 用默认曲线
+strength = rec.StrengthWith(time.Now(), cfg)     // 用指定曲线
+```
+
+---
+
+## 3. 访问记账与弱记忆归档
+
+> 本节三个能力（`TouchMemory`/`TouchMemories`/`ArchiveWeakMemories`）位于 **store 层**（`*store.BadgerStore`），`gracedb.DB` 门面未暴露。使用方式二选一：
+> 1. 打开时持有 store 句柄（`Open` 的 store 实例）直接调用；
+> 2. 在 `db` 之上包一层 `*store.BadgerStore`。
+
+### 3.1 记录一次"翻阅"（复习）
+
+每次用户真正用到某条记忆（召回并采纳），调用 `TouchMemory` 会递增 `AccessCount` 并刷新 `LastAccessAt`，让这条记忆**变强**。`TouchMemories` 批量记账（单事务）。
+
+```go
+// 用 memoryID 即可（bucket 由 mem:idx: 索引反查，无需显式传 bucket）
+err := store.TouchMemory("memory:user:user-1:diary", rec.ID)
+
+// 或批量（直接传 memory ID 数组）
+_ = store.TouchMemories([]string{"episode:abc:0", "episode:abc:1"})
+```
+
+> `bucketID` 由 scope/user/namespace 决定。常见：user 域 `memory:user:<userID>:<namespace>`；session 域 `memory:session:<sessionID>:<namespace>`。
+
+### 3.2 弱记忆归档（自动"遗忘"）
+
+对老化且强度低的记忆做**归档**（标记 `Archived`，不开 `IncludeArchived` 时普通检索不再返回）。幂等，可定时跑。
+
+```go
+archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.ArchiveOptions{
+    StrengthThreshold: 0.5,                       // 强度 < 0.5 视为弱
+    MaxIdle:           30 * 24 * time.Hour,       // 且至少 30 天未被访问
+})
+// 返回本次发生归档状态变化的条数
+```
+
+**检索时想找回归档记忆**：`MemorySearchRequest{..., IncludeArchived: true}`。
+
+---
+
+## 4. 记忆提炼 / 合并 + 回溯
+
+把相似记忆合并成一条"主记忆"，减少冗余。合并依据**向量余弦相似度**与**强度**（强度最高的为主记忆）。
+
+```go
+res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8,  // 余弦相似度阈值（默认 0.8）
+    MinClusterSize:      2,    // 至少 2 条才合并（默认 2）
+    ReplaceOriginals:    false, // true=硬删子记忆；false=保留但标记（默认）
+})
+// res.Clusters / res.Merged / res.Removed
+```
+
+**合并后保留的双向链接**（重要）：
+- 主记忆记录 `merged_from: [subID...]`（来源可追溯，即使硬删子记忆）。
+- 子记忆记录 `merged_into: mainID`。
+
+**回溯查询**——给定任意一条记忆（主记忆或其任一子记忆），返回整条合并链：
+
+```go
+trace, err := svc.ConsolidationTrace(ctx, "episode:abc:0")
+// trace.Root:   链顶层的主记忆（nil 表示独立记忆）
+// trace.Members:根下所有被吸收成员（含多级合并的孙级）
+```
+
+---
+
+## 5. 分层唤醒（L0–L3）与上下文预算
+
+`WakeUpLayers` 把需要"叫醒"一个 AI 助手的上下文按密度分层组装：L0 身份 → L1 近期记忆 → L2 知识 → L3 全量拼接。L1 记忆**按强度排序**（最强优先）。
+
+```go
+layers, err := svc.WakeUpLayers(ctx, memoryflow.WakeUpLayersRequest{
+    Identity: "你是……（身份设定）",
+    ContextBudget: 1200, // 总字符预算；>0 时按 40/30/30 分给 L1/L2/L3 裁剪
+    Recall: memoryflow.RecallRequest{
+        UserID:          "user-1",
+        Namespace:       "notes",
+        Scope:           types.MemoryScopeUser,
+        TopKMemories:    20,
+        TopKKnowledge:   5,
+        DisableKnowledge: false,
+    },
+})
+
+for _, l := range layers.Layers {
+    fmt.Printf("[%s] %s\n%s\n", l.Level, l.Title, l.Text)
+}
+```
+
+- `ContextBudget <= 0`：各层全量输出（旧行为）；`> 0`：按份额裁剪，避免上下文爆仓。
+- `Recall` 返回 `layers.Recall`，内含融合的 `Memories` 与 `Knowledge`（带 `StrengthScore` 等解释维度）。
+
+---
+
+## 6. FTS 索引重建（索引自愈）
+
+若从备份恢复、或索引损坏导致词法检索失效，可从已存内容**重建倒排索引**（只重建目标集合/桶，不影响他人）：
+
+```go
+// 通用集合：按 collection 名重建 fts: 倒排索引
+err := db.RebuildFTSIndex("notes_docs")
+
+// 记忆桶：按 bucketID 重建独立的 mem:fts: 索引
+err := db.RebuildMemoryFTSIndex("memory:user:user-1:notes")
+```
+
+无向量、仅做词法检索的场景也可用。实测：5000 条文档集合约 0.66s、记忆桶约 1.06s 全量重建（i7-9750H，见设计文档 `3.3`）。
+
+---
+
+## 7. 完整生命周期示例（最佳实践）
+
+把上述串成一个"记 → 用 → 保养"的闭环：
+
+```go
+// ① 打开：自定义遗忘曲线
+db, _ := gdb.Open("./data",
+    gdb.WithEmbedder(myEmbedder),
+    gdb.WithMemoryStrengthConfig(&types.StrengthConfig{DecayHalfLife: 48 * time.Hour}),
+)
+svc := memoryflow.New(db, nil, nil)
+// store 为打开时持有的 *store.BadgerStore 句柄（TouchMemories/归档在 store 层）
+var store *store.BadgerStore
+
+// ② 记：写入记忆（diary 或 transcript）
+rec, _ := db.SaveMemory(types.MemorySaveRequest{
+    UserID: "user-1", Namespace: "notes", Content: "用户喜欢猫咪", Importance: 0.8,
+})
+
+// ③ 用：召回时对被采纳的记忆"翻阅"一次
+hits, _ := db.SearchMemory(types.MemorySearchRequest{
+    Query: "cat", UserID: "user-1", Namespace: "notes", TopK: 5,
+})
+var used []string
+for _, h := range hits { used = append(used, h.Memory.ID) }
+_ = store.TouchMemories(used) // 记账强化（store 层）
+
+// ④ 唤醒：组装上下文（强度排序 + 预算裁剪）
+layers, _ := svc.WakeUpLayers(ctx, memoryflow.WakeUpLayersRequest{ /* … */ })
+
+// ⑤ 定期保养（可后台定时）：
+//    a) 归档弱记忆   → 回收、不再干扰召回
+//    b) 合并相似记忆 → 去冗余
+//    c) 需要时可重建 FTS 自愈
+// ⑥ 回溯：随时查某条记忆的来源链
+trace, _ := svc.ConsolidationTrace(ctx, rec.ID)
+```
+
+---
+
+## 相关文档
+
+- [模块指南 modules.md](modules.md) — memoryflow / store 包职责
+- [设计文档（记忆系统进阶）](superpowers/specs/2026-08-06-memory-system-advancement-design.md) — 强度模型与基准细节
+- [英文版接入指南](advanced-memory-en.md)

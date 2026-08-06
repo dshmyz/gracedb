@@ -40,6 +40,7 @@ OpenTelemetry hooks.
 | [Architecture](docs/architecture.md) | Layered architecture, data flow, index system, extension points |
 | [Module Guide](docs/modules.md) | Package responsibilities, key types, dependency graph |
 | [Implementation Plan](IMPLEMENTATION_PLAN.md) | Phased development roadmap |
+| [Advanced Memory](docs/advanced-memory.md) | Memory strength model, consolidation, layered wake-up, FTS rebuild |
 | [中文版](README_CN.md) | 中文文档 |
 
 ## Features

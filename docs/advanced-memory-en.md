@@ -1,0 +1,214 @@
+# Advanced Memory: Consumer Integration Guide
+
+> Applies to: this guide covers every public API of the advanced memory system (memory strength model, consolidation, layered wake-up, index persistence). 中文版见 [advanced-memory.md](advanced-memory.md).
+
+The advanced memory capabilities are built on a **unified memory strength model**: each memory computes a live `[0,1]` strength score from its importance, how many times it was revisited, and the elapsed time since the last access. That score drives forgetting, archival, consolidation, wake-up ordering, and retrieval ranking.
+
+---
+
+## 1. Quick wiring
+
+gracedb's `DB` facade fully implements `memoryflow.DBInterface`, so you can **pass `db` straight to `memoryflow.New`** to get every memory-workflow capability (no extra wrapper needed).
+
+```go
+import (
+    gdb "github.com/dshmyz/gracedb"
+    "github.com/dshmyz/gracedb/pkg/memoryflow"
+)
+
+db, _ := gdb.Open("./data", gdb.WithEmbedder(myEmbedder))
+
+// Memory workflow service: consolidation, trace-back, layered wake-up.
+svc := memoryflow.New(db, nil, nil)
+```
+
+- First arg `DBInterface` — pass `db`.
+- Second arg `QueryPlanner` (`nil` → default `DefaultQueryPlanner`).
+- Third arg `SessionExtractor` (`nil` → default empty extractor; pass `nil` to skip knowledge promotion).
+
+---
+
+## 2. Tuning the memory strength curve (forgetting speed)
+
+Strength = base (importance) × familiarity (times revisited) × exponential decay. The default half-life is **7 days**; tune it to your business with a functional option.
+
+```go
+db, _ := gdb.Open("./data",
+    gdb.WithMemoryStrengthConfig(&types.StrengthConfig{
+        DecayHalfLife:    24 * time.Hour, // forget fast: 1 day; default 7 days
+        BaseMin:          0.4,            // zero-importance baseline (default 0.4)
+        AccessSaturation: 3.0,            // familiarity saturation (default 3.0); larger = harder to "stick"
+    }),
+)
+```
+
+**Precedence (highest first):**
+
+| Priority | Source | Notes |
+|----------|--------|-------|
+| 1 | `MemoryRecord.DecayHalfLife` | per-record override; >0 ignores the rest |
+| 2 | `WithMemoryStrengthConfig` (DB-level) | the whole DB's default curve |
+| 3 | built-in defaults | `MemoryStrengthDecayHalfLife` etc. |
+
+**Get a strength score** (for your own math or ordering):
+
+```go
+strength := rec.Strength(time.Now())             // default curve
+strength = rec.StrengthWith(time.Now(), cfg)     // specified curve
+```
+
+---
+
+## 3. Access accounting & weak-memory archival
+
+> All three capabilities in this section (`TouchMemory`/`TouchMemories`/`ArchiveWeakMemories`) live on the **store layer** (`*store.BadgerStore`); they are not exposed on the `gracedb.DB` facade. Two ways to use them:
+> 1. Hold a store handle at open time and call directly;
+> 2. Wrap `db` in a `*store.BadgerStore`.
+
+### 3.1 Record one "revisit" (review)
+
+Each time a user really uses a memory (retrieved and adopted), call `TouchMemory` to increment `AccessCount` and refresh `LastAccessAt`, making the memory **stronger**. `TouchMemories` batches accounting (single transaction).
+
+```go
+// Use the memoryID (the bucket is resolved from the mem:idx: index; no
+// need to pass the bucket explicitly)
+err := store.TouchMemory("memory:user:user-1:diary", rec.ID)
+
+// or in batch (just pass the memory ID array)
+_ = store.TouchMemories([]string{"episode:abc:0", "episode:abc:1"})
+```
+
+> `bucketID` is determined by scope/user/namespace. Common: user domain `memory:user:<userID>:<namespace>`; session domain `memory:session:<sessionID>:<namespace>`.
+
+### 3.2 Weak-memory archival (automatic "forgetting")
+
+Archive old, low-strength memories (flag `Archived`; without `IncludeArchived` they no longer appear in normal retrieval). Idempotent — safe to run on a schedule.
+
+```go
+archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.ArchiveOptions{
+    StrengthThreshold: 0.5,                       // strength < 0.5 counts as weak
+    MaxIdle:           30 * 24 * time.Hour,       // and idle for at least 30 days
+})
+// returns how many memories changed archival state this run
+```
+
+**To pull archived memories back into results**: `MemorySearchRequest{..., IncludeArchived: true}`.
+
+---
+
+## 4. Memory consolidation + trace-back
+
+Merge similar memories into one "main memory" to cut redundancy. Merging keys on **cosine similarity** and **strength** (highest-strength becomes the main memory).
+
+```go
+res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8,  // cosine-similarity threshold (default 0.8)
+    MinClusterSize:      2,    // only merge when at least 2 (default 2)
+    ReplaceOriginals:    false, // true=hard-delete sub-memories; false=keep but flag (default)
+})
+// res.Clusters / res.Merged / res.Removed
+```
+
+**Bidirectional links preserved after merge** (important):
+- Main memory records `merged_from: [subID...]` (lineage stays traceable even after hard-deleting subs).
+- Sub-memories record `merged_into: mainID`.
+
+**Trace-back** — given any memory (main or any sub), returns the whole consolidation chain:
+
+```go
+trace, err := svc.ConsolidationTrace(ctx, "episode:abc:0")
+// trace.Root:   the chain's top main memory (nil = standalone memory)
+// trace.Members: all absorbed members under the root (incl. multi-level grandchildren)
+```
+
+---
+
+## 5. Layered wake-up (L0–L3) & context budget
+
+`WakeUpLayers` assembles the context needed to "wake up" an AI assistant by density: L0 identity → L1 recent memories → L2 knowledge → L3 full splice. L1 memories are **sorted by strength** (strongest first).
+
+```go
+layers, err := svc.WakeUpLayers(ctx, memoryflow.WakeUpLayersRequest{
+    Identity: "You are …（identity）",
+    ContextBudget: 1200, // total char budget; >0 splits 40/30/30 across L1/L2/L3 for trimming
+    Recall: memoryflow.RecallRequest{
+        UserID:          "user-1",
+        Namespace:       "notes",
+        Scope:           types.MemoryScopeUser,
+        TopKMemories:    20,
+        TopKKnowledge:   5,
+        DisableKnowledge: false,
+    },
+})
+
+for _, l := range layers.Layers {
+    fmt.Printf("[%s] %s\n%s\n", l.Level, l.Title, l.Text)
+}
+```
+
+- `ContextBudget <= 0`: each layer outputs in full (legacy behavior); `> 0`: trim by share to keep the context from overflowing.
+- `Recall` is returned as `layers.Recall`, holding the fused `Memories` and `Knowledge` (with explanation dimensions like `StrengthScore`).
+
+---
+
+## 6. FTS index rebuild (index healing)
+
+When restoring from backup, or if the lexical index is corrupted, rebuild the inverted index from stored content (only the target collection/bucket — no impact on others):
+
+```go
+// Generic collections: rebuild the fts: inverted index by collection name
+err := db.RebuildFTSIndex("notes_docs")
+
+// Memory buckets: rebuild the independent mem:fts: index by bucketID
+err := db.RebuildMemoryFTSIndex("memory:user:user-1:notes")
+```
+
+Also usable when you do lexical-only retrieval without vectors. Measured: a full rebuild of a 5000-doc collection ~0.66s, memory bucket ~1.06s (i7-9750H — see design doc `3.3`).
+
+---
+
+## 7. Full lifecycle example (best practice)
+
+Weave the above into a "save → use → maintain" loop:
+
+```go
+// ① Open: custom forgetting curve
+db, _ := gdb.Open("./data",
+    gdb.WithEmbedder(myEmbedder),
+    gdb.WithMemoryStrengthConfig(&types.StrengthConfig{DecayHalfLife: 48 * time.Hour}),
+)
+svc := memoryflow.New(db, nil, nil)
+// store is the *store.BadgerStore handle held at open time (TouchMemories/archival live on the store layer)
+var store *store.BadgerStore
+
+// ② Save: write memories (diary or transcript)
+rec, _ := db.SaveMemory(types.MemorySaveRequest{
+    UserID: "user-1", Namespace: "notes", Content: "The user likes cats", Importance: 0.8,
+})
+
+// ③ Use: "revisit" each adopted memory on recall
+hits, _ := db.SearchMemory(types.MemorySearchRequest{
+    Query: "cat", UserID: "user-1", Namespace: "notes", TopK: 5,
+})
+var used []string
+for _, h := range hits { used = append(used, h.Memory.ID) }
+_ = store.TouchMemories(used) // account to strengthen (store layer)
+
+// ④ Wake: assemble context (strength ordering + budget trimming)
+layers, _ := svc.WakeUpLayers(ctx, memoryflow.WakeUpLayersRequest{ /* … */ })
+
+// ⑤ Routine maintenance (can run in the background on a schedule):
+//    a) Archive weak memories → reclaim, stop polluting recall
+//    b) Consolidate similar memories → de-duplicate
+//    c) Rebuild FTS when needed → self-heal
+// ⑥ Trace-back: inspect any memory's lineage any time
+trace, _ := svc.ConsolidationTrace(ctx, rec.ID)
+```
+
+---
+
+## Related docs
+
+- [Module guide modules.md](modules.md) — memoryflow / store package responsibilities
+- [Design doc (memory system advancement)](superpowers/specs/2026-08-06-memory-system-advancement-design.md) — strength model & benchmark details
+- [中文版接入指南](advanced-memory.md)
