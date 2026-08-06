@@ -1,27 +1,30 @@
 package store
 
-// levenshtein computes the edit distance between two strings.
+// levenshtein computes the edit distance between two strings. It operates on
+// Unicode code points (runes) rather than bytes, so a single CJK character
+// counts as one edit instead of three.
 func levenshtein(a, b string) int {
-	if len(a) == 0 {
-		return len(b)
+	ar, br := []rune(a), []rune(b)
+	if len(ar) == 0 {
+		return len(br)
 	}
-	if len(b) == 0 {
-		return len(a)
+	if len(br) == 0 {
+		return len(ar)
 	}
 
 	// Only need last two rows.
-	prev := make([]int, len(b)+1)
-	curr := make([]int, len(b)+1)
+	prev := make([]int, len(br)+1)
+	curr := make([]int, len(br)+1)
 
-	for j := 0; j <= len(b); j++ {
+	for j := 0; j <= len(br); j++ {
 		prev[j] = j
 	}
 
-	for i := 1; i <= len(a); i++ {
+	for i := 1; i <= len(ar); i++ {
 		curr[0] = i
-		for j := 1; j <= len(b); j++ {
+		for j := 1; j <= len(br); j++ {
 			cost := 1
-			if a[i-1] == b[j-1] {
+			if ar[i-1] == br[j-1] {
 				cost = 0
 			}
 			curr[j] = min3(curr[j-1]+1, prev[j]+1, prev[j-1]+cost)
@@ -29,7 +32,7 @@ func levenshtein(a, b string) int {
 		prev, curr = curr, prev
 	}
 
-	return prev[len(b)]
+	return prev[len(br)]
 }
 
 func min3(a, b, c int) int {
