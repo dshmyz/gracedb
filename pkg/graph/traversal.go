@@ -11,6 +11,7 @@ func (g *GraphStore) BFS(startNodeID string, opts NeighborOptions) (*TraversalRe
 
 	var resultNodes []*GraphNode
 	var resultEdges []*GraphEdge
+	seenEdges := make(map[string]bool)
 	queue := []string{startNodeID}
 	depth := 0
 
@@ -22,20 +23,21 @@ func (g *GraphStore) BFS(startNodeID string, opts NeighborOptions) (*TraversalRe
 				continue
 			}
 
-			for i, n := range neighbors {
+			for _, n := range neighbors {
 				if !visited[n.ID] {
 					visited[n.ID] = true
 					nextLevel = append(nextLevel, n.ID)
 					resultNodes = append(resultNodes, n)
-					if i < len(edges) {
-						resultEdges = append(resultEdges, edges[i])
-					}
 				}
 			}
 
-			// Also add edges for already-visited nodes.
+			// Collect every edge incident to this node exactly once.
+			// GetNeighbors returns each edge once per node, but an edge can be
+			// encountered from several nodes (or twice within one call), so
+			// deduplicate by edge ID.
 			for _, e := range edges {
-				if visited[e.ToNodeID] || visited[e.FromNodeID] {
+				if !seenEdges[e.ID] {
+					seenEdges[e.ID] = true
 					resultEdges = append(resultEdges, e)
 				}
 			}
@@ -57,6 +59,7 @@ func (g *GraphStore) DFS(startNodeID string, opts NeighborOptions) (*TraversalRe
 	}
 
 	visited := make(map[string]bool)
+	seenEdges := make(map[string]bool)
 	var resultNodes []*GraphNode
 	var resultEdges []*GraphEdge
 
@@ -72,13 +75,18 @@ func (g *GraphStore) DFS(startNodeID string, opts NeighborOptions) (*TraversalRe
 			return
 		}
 
-		for i, n := range neighbors {
+		for _, n := range neighbors {
 			if !visited[n.ID] {
 				resultNodes = append(resultNodes, n)
-				if i < len(edges) {
-					resultEdges = append(resultEdges, edges[i])
-				}
 				dfs(n.ID, depth+1)
+			}
+		}
+
+		// Collect each edge incident to this node exactly once.
+		for _, e := range edges {
+			if !seenEdges[e.ID] {
+				seenEdges[e.ID] = true
+				resultEdges = append(resultEdges, e)
 			}
 		}
 	}

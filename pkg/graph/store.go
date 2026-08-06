@@ -112,15 +112,30 @@ func (g *GraphStore) DeleteNode(id string) error {
 			return err
 		}
 
-		// Delete main edge entries.
+		// Delete main edge entries and their type-index entries.
 		seen := make(map[string]bool)
 		for _, eID := range edgeIDs {
 			if seen[eID] {
 				continue
 			}
 			seen[eID] = true
+			// Load the type before deleting the main entry so the type-index
+			// key can be computed.
+			var eType string
+			if edge, err := g.loadEdge(txn, eID); err == nil {
+				eType = edge.Type
+			}
 			if err := txn.Delete([]byte(edgePrefix + eID)); err != nil && err != badger.ErrKeyNotFound {
 				return err
+			}
+			// Clean up the edge-type index so it does not leak orphaned
+			// entries after node deletion (DeleteEdge does this, DeleteNode
+			// must too).
+			if eType != "" {
+				typeKey := []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, eType, eID))
+				if err := txn.Delete(typeKey); err != nil && err != badger.ErrKeyNotFound {
+					return err
+				}
 			}
 		}
 		return nil
@@ -222,7 +237,14 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 		opts.Direction = "out"
 	}
 
-	var edgeIDs []string
+	// Each collected edge records whether it was found via an outgoing (from)
+	// or incoming (to) index. This determines which endpoint is the neighbor,
+	// and is required to resolve the correct neighbor for Direction "both".
+	type edgeHit struct {
+		id         string
+		outgoing   bool // true: edge.FromNodeID == nodeID; false: edge.ToNodeID == nodeID
+	}
+	var hits []edgeHit
 	err := g.db.View(func(txn *badger.Txn) error {
 		if opts.Direction == "out" || opts.Direction == "both" {
 			prefix := fmt.Sprintf("%s%s:", edgeFromPrefix, nodeID)
@@ -230,7 +252,9 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 			if err != nil {
 				return err
 			}
-			edgeIDs = append(edgeIDs, eIDs...)
+			for _, id := range eIDs {
+				hits = append(hits, edgeHit{id: id, outgoing: true})
+			}
 		}
 		if opts.Direction == "in" || opts.Direction == "both" {
 			prefix := fmt.Sprintf("%s%s:", edgeToPrefix, nodeID)
@@ -238,7 +262,9 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 			if err != nil {
 				return err
 			}
-			edgeIDs = append(edgeIDs, eIDs...)
+			for _, id := range eIDs {
+				hits = append(hits, edgeHit{id: id, outgoing: false})
+			}
 		}
 		return nil
 	})
@@ -246,24 +272,25 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 		return nil, nil, err
 	}
 
-	if opts.Limit > 0 && len(edgeIDs) > opts.Limit {
-		edgeIDs = edgeIDs[:opts.Limit]
+	if opts.Limit > 0 && len(hits) > opts.Limit {
+		hits = hits[:opts.Limit]
 	}
 
 	var nodes []*GraphNode
 	var edges []*GraphEdge
 	seen := make(map[string]*GraphNode)
 
-	for _, eID := range edgeIDs {
-		edge, err := g.GetEdge(eID)
+	for _, h := range hits {
+		edge, err := g.GetEdge(h.id)
 		if err != nil {
 			continue
 		}
 		edges = append(edges, edge)
 
-		// Determine which endpoint is the neighbor.
+		// Determine which endpoint is the neighbor. For outgoing edges the
+		// neighbor is the target; for incoming edges it is the source.
 		neighborID := edge.ToNodeID
-		if opts.Direction == "in" {
+		if !h.outgoing {
 			neighborID = edge.FromNodeID
 		}
 

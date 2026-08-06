@@ -102,6 +102,112 @@ func TestGetNeighbors(t *testing.T) {
 	}
 }
 
+func TestGetNeighbors_outInBoth(t *testing.T) {
+	g := newTestGraphStore(t)
+
+	// A --e1--> B ; C --e2--> A
+	_ = g.UpsertNode(&GraphNode{ID: "A"})
+	_ = g.UpsertNode(&GraphNode{ID: "B"})
+	_ = g.UpsertNode(&GraphNode{ID: "C"})
+	_ = g.UpsertEdge(&GraphEdge{ID: "e1", FromNodeID: "A", ToNodeID: "B", Type: "rel"})
+	_ = g.UpsertEdge(&GraphEdge{ID: "e2", FromNodeID: "C", ToNodeID: "A", Type: "rel"})
+
+	// out: only B.
+	nodes, edges, err := g.GetNeighbors("A", NeighborOptions{Direction: "out"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := neighborIDs(nodes); !equalStrings(got, []string{"B"}) {
+		t.Errorf("out neighbors = %v, want [B]", got)
+	}
+	if len(edges) != 1 {
+		t.Errorf("out edges = %d, want 1", len(edges))
+	}
+
+	// in: only C.
+	nodes, _, err = g.GetNeighbors("A", NeighborOptions{Direction: "in"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := neighborIDs(nodes); !equalStrings(got, []string{"C"}) {
+		t.Errorf("in neighbors = %v, want [C]", got)
+	}
+
+	// both: B and C (regression: previously returned A as its own neighbor
+	// and dropped C for the incoming edge).
+	nodes, edges, err = g.GetNeighbors("A", NeighborOptions{Direction: "both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := neighborIDs(nodes); !equalStrings(got, []string{"B", "C"}) {
+		t.Errorf("both neighbors = %v, want [B C]", got)
+	}
+	for _, n := range nodes {
+		if n.ID == "A" {
+			t.Errorf("both neighbors must not include self (A), got %v", neighborIDs(nodes))
+		}
+	}
+	if len(edges) != 2 {
+		t.Errorf("both edges = %d, want 2", len(edges))
+	}
+}
+
+func TestDeleteNode_cleansTypeIndex(t *testing.T) {
+	g := newTestGraphStore(t)
+
+	_ = g.UpsertNode(&GraphNode{ID: "A"})
+	_ = g.UpsertNode(&GraphNode{ID: "B"})
+	_ = g.UpsertEdge(&GraphEdge{ID: "e1", FromNodeID: "A", ToNodeID: "B", Type: "rel"})
+	_ = g.UpsertEdge(&GraphEdge{ID: "e2", FromNodeID: "B", ToNodeID: "A", Type: "rel"})
+
+	if err := g.DeleteNode("A"); err != nil {
+		t.Fatal(err)
+	}
+
+	left := scanTypeIndexKeys(g)
+	if len(left) != 0 {
+		t.Errorf("DeleteNode left orphaned edge-type index keys: %v", left)
+	}
+}
+
+func neighborIDs(nodes []*GraphNode) []string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ids = append(ids, n.ID)
+	}
+	return ids
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	setB := make(map[string]bool, len(b))
+	for _, s := range b {
+		setB[s] = true
+	}
+	for _, s := range a {
+		if !setB[s] {
+			return false
+		}
+	}
+	return true
+}
+
+func scanTypeIndexKeys(g *GraphStore) []string {
+	var out []string
+	_ = g.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		prefix := []byte(edgeTypePrefix)
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			out = append(out, string(it.Item().Key()))
+		}
+		return nil
+	})
+	return out
+}
+
 func TestDeleteNode(t *testing.T) {
 	g := newTestGraphStore(t)
 
@@ -145,6 +251,23 @@ func TestBFS(t *testing.T) {
 	if len(result.Nodes) < 2 {
 		t.Fatalf("expected at least 2 nodes from BFS depth=2, got %d", len(result.Nodes))
 	}
+
+	// No duplicate edges (regression: the same edge was appended multiple times).
+	seen := make(map[string]bool)
+	for _, e := range result.Edges {
+		if seen[e.ID] {
+			t.Fatalf("BFS returned duplicate edge %q in %v", e.ID, edgeIDsOf(result.Edges))
+		}
+		seen[e.ID] = true
+	}
+}
+
+func edgeIDsOf(edges []*GraphEdge) []string {
+	ids := make([]string, 0, len(edges))
+	for _, e := range edges {
+		ids = append(ids, e.ID)
+	}
+	return ids
 }
 
 func TestShortestPath(t *testing.T) {
