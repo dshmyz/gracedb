@@ -142,6 +142,10 @@ type WakeUpLayer struct {
 type WakeUpLayersRequest struct {
 	Identity string
 	Recall   RecallRequest
+	// ContextBudget is the total character budget across wake-up layers. When
+	// > 0, each layer's content is trimmed to fit its share; otherwise layers
+	// are assembled in full (legacy behavior).
+	ContextBudget int
 }
 
 // WakeUpLayersResponse returns all tiers.

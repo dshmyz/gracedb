@@ -3,6 +3,7 @@ package memoryflow
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -194,6 +195,15 @@ func (s *Service) Recall(ctx context.Context, req RecallRequest) (*RecallRespons
 	return resp, err
 }
 
+// wakeUpBudgets splits a total character budget into per-layer shares (nonzero
+// only when ctxBudget > 0, i.e. the caller opted into budget trimming).
+func wakeUpBudgets(ctxBudget int) (l1, l2, l3 int) {
+	if ctxBudget <= 0 {
+		return 0, 0, 0
+	}
+	return ctxBudget * 40 / 100, ctxBudget * 30 / 100, ctxBudget * 30 / 100
+}
+
 // WakeUpLayers assembles all wake-up context tiers.
 func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*WakeUpLayersResponse, error) {
 	recallResp, err := s.Recall(ctx, req.Recall)
@@ -201,9 +211,10 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		return nil, err
 	}
 
+	l1Budget, l2Budget, l3Budget := wakeUpBudgets(req.ContextBudget)
 	var layers []WakeUpLayer
 
-	// L0: Identity
+	// L0: Identity (always included when present).
 	if req.Identity != "" {
 		layers = append(layers, WakeUpLayer{
 			Level: WakeUpLevelL0,
@@ -212,11 +223,28 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		})
 	}
 
-	// L1: Recent memories
+	// L1: Recent memories, ranked by strength and trimmed to the L1 budget.
 	if len(recallResp.Memories) > 0 {
+		mems := make([]types.MemorySearchHit, len(recallResp.Memories))
+		copy(mems, recallResp.Memories)
+		now := time.Now()
+		sort.SliceStable(mems, func(i, j int) bool {
+			return mems[i].Memory.Strength(now) > mems[j].Memory.Strength(now)
+		})
+
 		var text string
-		for _, m := range recallResp.Memories {
-			text += fmt.Sprintf("- %s\n", m.Memory.Content)
+		if l1Budget > 0 {
+			for _, m := range mems {
+				line := fmt.Sprintf("- %s\n", m.Memory.Content)
+				if len(line) > l1Budget || len(text)+len(line) > l1Budget {
+					break
+				}
+				text += line
+			}
+		} else {
+			for _, m := range mems {
+				text += fmt.Sprintf("- %s\n", m.Memory.Content)
+			}
 		}
 		layers = append(layers, WakeUpLayer{
 			Level: WakeUpLevelL1,
@@ -225,11 +253,15 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		})
 	}
 
-	// L2: Knowledge
+	// L2: Knowledge, trimmed to the L2 budget.
 	if len(recallResp.Knowledge) > 0 {
 		var text string
 		for _, k := range recallResp.Knowledge {
-			text += fmt.Sprintf("- [%s] %s\n", k.Title, k.Snippet)
+			line := fmt.Sprintf("- [%s] %s\n", k.Title, k.Snippet)
+			if l2Budget > 0 && (len(line) > l2Budget || len(text)+len(line) > l2Budget) {
+				break
+			}
+			text += line
 		}
 		layers = append(layers, WakeUpLayer{
 			Level: WakeUpLevelL2,
@@ -238,12 +270,19 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		})
 	}
 
-	// L3: Full context
+	// L3: Full context, trimmed to the L3 budget.
 	if recallResp.Context != "" {
+		text := recallResp.Context
+		if l3Budget > 0 {
+			runes := []rune(text)
+			if len(runes) > l3Budget {
+				text = string(runes[:l3Budget]) + "..."
+			}
+		}
 		layers = append(layers, WakeUpLayer{
 			Level: WakeUpLevelL3,
 			Title: "Full Context",
-			Text:  recallResp.Context,
+			Text:  text,
 		})
 	}
 
@@ -252,6 +291,7 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		Recall: *recallResp,
 	}, nil
 }
+
 
 // CloseSession ingests transcript and optionally promotes knowledge.
 func (s *Service) CloseSession(ctx context.Context, req CloseSessionRequest) (*CloseSessionResponse, error) {
