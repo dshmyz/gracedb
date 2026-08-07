@@ -1,6 +1,7 @@
 package types
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -136,5 +137,85 @@ func TestStrength_RecordHalfLifeOverrides(t *testing.T) {
 	if got := fast.StrengthWith(now, &StrengthConfig{DecayHalfLife: 48 * time.Hour}); got >= base.StrengthWith(now, nil) {
 		t.Errorf("record DecayHalfLife should take precedence, got %v vs base %v",
 			got, base.StrengthWith(now, nil))
+	}
+}
+
+// TestStrengthWith_BaseMinRaisesZeroImportanceBaseline verifies a caller-supplied
+// BaseMin lifts the strength floor of a zero-importance, unreviewed, fresh memory.
+// Formula: base = BaseMin + (1-BaseMin)*importance; with importance=0 the strength
+// equals BaseMin exactly.
+func TestStrengthWith_BaseMinRaisesZeroImportanceBaseline(t *testing.T) {
+	now := fixedNow()
+	m := MemoryRecord{Importance: 0, CreatedAt: now}
+
+	def := m.StrengthWith(now, nil)                    // BaseMin 0.4
+	raised := m.StrengthWith(now, &StrengthConfig{BaseMin: 0.6})
+	lowed := m.StrengthWith(now, &StrengthConfig{BaseMin: 0.2})
+
+	if def != 0.4 {
+		t.Errorf("default zero-importance baseline want 0.4, got %v", def)
+	}
+	if raised != 0.6 {
+		t.Errorf("BaseMin 0.6 should set zero-importance strength to 0.6, got %v", raised)
+	}
+	if lowed != 0.2 {
+		t.Errorf("BaseMin 0.2 should set zero-importance strength to 0.2, got %v", lowed)
+	}
+	if raised <= def || lowed >= def {
+		t.Errorf("BaseMin should move baseline monotonically: def=%v raised=%v lowed=%v",
+			def, raised, lowed)
+	}
+}
+
+// TestStrengthWith_AccessSaturationControlsFamiliarityGrowth verifies a larger
+// AccessSaturation (denominator K) makes familiarity grow more slowly, so the
+// same number of reviews boosts strength less. With zero idle, only the
+// familiarity term differs.
+func TestStrengthWith_AccessSaturationControlsFamiliarityGrowth(t *testing.T) {
+	now := fixedNow()
+	m := MemoryRecord{Importance: 0.5, CreatedAt: now, AccessCount: 3, LastAccessAt: &now}
+
+	// base = 0.4 + 0.6*0.5 = 0.7, no idle → decay 1. familiarity = 1 + 3/(3+K).
+	// K=10: 1 + 3/13 = 1.2308 → 0.8615.  K=30: 1 + 3/33 = 1.0909 → 0.7636.
+	// Both stay under 1.0 (no clamping) so the difference shows cleanly.
+	eager := m.StrengthWith(now, &StrengthConfig{AccessSaturation: 10})
+	slow := m.StrengthWith(now, &StrengthConfig{AccessSaturation: 30})
+
+	if slow >= eager {
+		t.Errorf("larger AccessSaturation must grow familiarity slower, eager=%v slow=%v",
+			eager, slow)
+	}
+	if want := 0.7 * (1.0 + 3.0/13.0); eager != want {
+		t.Errorf("AccessSaturation=10, AccessCount=3 want %v, got %v", want, eager)
+	}
+}
+
+// TestStrengthWith_ConfFieldMergeVerifiesMixedDefaults verifies that a config with
+// only some fields set falls back to defaults for the rest, and that a per-record
+// DecayHalfLife combines with a config-specified BaseMin (each parameter applied
+// independently, record decay winning for half-life).
+func TestStrengthWith_ConfFieldMergeVerifiesMixedDefaults(t *testing.T) {
+	now := fixedNow()
+
+	// Config sets BaseMin only; DecayHalfLife zero -> must fall back to the
+	// 7-day default, not become instant decay.
+	created := now.Add(-7 * 24 * time.Hour) // idle = exactly one default half-life
+	cfg := &StrengthConfig{BaseMin: 0.2}
+	m := MemoryRecord{Importance: 0.5, CreatedAt: created}
+	got := m.StrengthWith(now, cfg)
+
+	// Predicted: base = 0.2 + 0.8*0.5 = 0.6; decay at one half-life = 0.5.
+	if want := 0.6 * 0.5; math.Abs(got-want) > 1e-9 {
+		t.Errorf("mixed config (BaseMin only) want %v, got %v", want, got)
+	}
+
+	// Now add a per-record DecayHalfLife (1h) on top of the config's BaseMin:
+	// base still from config's BaseMin, but decay far stronger.
+	fastRec := MemoryRecord{Importance: 0.5, CreatedAt: created.Add(-24 * time.Hour),
+		DecayHalfLife: time.Hour}
+	gotFast := fastRec.StrengthWith(now, cfg)
+	if gotFast >= got {
+		t.Errorf("record DecayHalfLife should combine with config BaseMin to decay faster, fast=%v slow=%v",
+			gotFast, got)
 	}
 }
