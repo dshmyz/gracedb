@@ -247,6 +247,31 @@ svc := memoryflow.New(db, planner, extractor,
 - 失败回调收到本被吞掉的错误——合并失败依然**不抛给写路径**，仅通过回调可见。
 - 两者都在自动触发锁**之外同步调用**（回调内勿再触发阻塞性写）；未注册（nil）时行为与无声自动合并完全一致。
 
+### 4.6 合并配置运行时热更新
+
+合并配置（阈值、主记忆策略、合并策略、自动触发）在运行中可即时调整，立即生效于后续所有合并（自动 + 手动），**并发安全**（原子替换，基于 `atomic` 指针）。
+
+```go
+// 整体替换整个配置；nil 禁用自动合并（手动仍可传 per-call config）
+svc.ReplaceConsolidationConfig(&memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.95, MinClusterSize: 2, ReplaceOriginals: true,
+    MainBy: "importance",
+    Trigger: memoryflow.AutoTrigger{Enabled: true, On: []string{"ingest"}},
+})
+
+// 高频细粒度 setter——只改目标字段，保留其余
+svc.SetConsolidationThreshold(0.95)        // 改相似度阈值
+svc.SetConsolidationMainBy("importance")   // 改主记忆选择策略
+svc.SetConsolidationTrigger(memoryflow.AutoTrigger{Enabled: true, On: []string{"diary"}}) // 改自动触发
+```
+
+热更新语义：
+- `ReplaceConsolidationConfig(nil)` → 禁用自动合并；手动 `ConsolidateMemories` 显式传配置仍可合并。
+- 细粒度 setter 只改目标字段，其余（含已设阈值/触发）保持不变。
+- 传零值按既有"零值=默认"语义兜底（如 `SetConsolidationThreshold(0)` 恢复默认阈值 0.8）。
+- 构造期 `WithConsolidation` 是初始值；热更新 setter 后写者胜、立即生效。
+- 所有 setter 无失败路径、可并发调用（`-race` 安全）。
+
 **合并后保留的双向链接**（重要）：
 - 主记忆记录 `merged_from: [subID...]`（来源可追溯，即使硬删子记忆）。
 - 子记忆记录 `merged_into: mainID`。

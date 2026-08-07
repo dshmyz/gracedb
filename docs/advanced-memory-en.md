@@ -246,6 +246,32 @@ Callback semantics:
 - The error callback receives the otherwise-swallowed error — a merge failure still never fails the write path, it's only surfaced via the callback.
 - Both fire synchronously outside the auto-trigger lock (don't trigger a blocking write from inside); unregistered (nil) leaves behavior identical to silent auto-consolidation.
 
+### 4.6 Runtime hot-reload of the consolidation config
+
+The consolidation config (threshold, main-memory strategy, merge strategy, auto-trigger) can be re-tuned at runtime, taking effect immediately on all subsequent merges (auto + manual), **concurrency-safe** (atomic replacement on an `atomic` pointer).
+
+```go
+// Replace the whole config atomically; nil disables auto-consolidation
+// (manual ConsolidateMemories still takes an explicit per-call config)
+svc.ReplaceConsolidationConfig(&memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.95, MinClusterSize: 2, ReplaceOriginals: true,
+    MainBy: "importance",
+    Trigger: memoryflow.AutoTrigger{Enabled: true, On: []string{"ingest"}},
+})
+
+// High-frequency granular setters — touch only the target field, keep the rest
+svc.SetConsolidationThreshold(0.95)        // similarity threshold
+svc.SetConsolidationMainBy("importance")   // main-memory selection strategy
+svc.SetConsolidationTrigger(memoryflow.AutoTrigger{Enabled: true, On: []string{"diary"}}) // auto-trigger
+```
+
+Hot-reload semantics:
+- `ReplaceConsolidationConfig(nil)` → disables auto-consolidation; manual `ConsolidateMemories` with an explicit config still merges.
+- Granular setters touch only the target field; the rest (including a previously-set threshold/trigger) are preserved.
+- Passing zero restores the default via the existing zero-value semantics (e.g. `SetConsolidationThreshold(0)` restores the default 0.8).
+- Construct-time `WithConsolidation` is the initial value; a hot-reload setter wins (last write) and takes effect immediately.
+- All setters have no failure path and are safe to call concurrently (`-race` clean).
+
 **Bidirectional links preserved after merge** (important):
 - Main memory records `merged_from: [subID...]` (lineage stays traceable even after hard-deleting subs).
 - Sub-memories record `merged_into: mainID`.
