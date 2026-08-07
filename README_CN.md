@@ -316,6 +316,14 @@ go test -v ./pkg/index/    # 详细输出
 go test -bench=. ./pkg/store/  # 基准测试
 ```
 
+## 致谢
+
+gracedb 的灵感与构建离不开以下优秀项目：
+
+- [CortexDB](https://github.com/liliang-cn/cortexdb) — gracedb 以 CortexDB 的功能对等为设计参照，其 KnowledgeMemory、AutoRetain、GraphRAG 工具箱与 MemoryFlow 工作流均借鉴自 CortexDB 的架构与 API。
+- [Badger](https://github.com/dgraph-io/badger) — gracedb 默认存储引擎，通过 `badgerKV` 后端接入。Badger 的高性能 LSM-tree、MVCC 与 ACID 事务支持成就了 gracedb 的嵌入式设计；`KVBackend` 接口允许替换为其他引擎（如纯内存 `memkv`）。
+- [zsdodo](https://zsdodo.com/) — 致谢 zsdodo 社区对 gracedb 的关注与支持。
+
 ## 许可证
 
 MIT
