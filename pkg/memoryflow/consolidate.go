@@ -197,18 +197,21 @@ func (s *Service) bumpPendingWrites() {
 // OnAutoConsolidate / OnAutoConsolidateError callbacks, which run synchronously
 // outside autoMu so they cannot deadlock the write path.
 func (s *Service) maybeAutoConsolidate(ctx context.Context, userID, scope, namespace, event string) {
-	s.autoMu.Lock()
-	if s.consol == nil || !s.consol.Trigger.Enabled {
-		s.autoMu.Unlock()
+	// Load the config snapshot outside the lock: the config is atomically
+	// hot-reloadable and must never contend with or be read inside autoMu.
+	cfg := s.loadConsolidationCfg()
+	if cfg == nil || !cfg.Trigger.Enabled {
 		return
 	}
+
 	now := s.nowFunc()
 	key := scope + ":" + namespace
+	s.autoMu.Lock()
 	if last, ok := s.lastConsolidation[key]; ok && now.Sub(last) < autoConsolidateThrottle {
 		s.autoMu.Unlock()
 		return // throttled
 	}
-	trig := s.consol.Trigger
+	trig := cfg.Trigger
 	afterWritesMet := trig.AfterWrites > 0 && s.pendingWrites >= uint64(trig.AfterWrites)
 	if !triggerFires(trig, event, afterWritesMet) {
 		s.autoMu.Unlock()
@@ -412,7 +415,7 @@ func resolveMainPicker(opts ConsolidateOptions) func(cluster []*types.MemoryReco
 // sub-memories are kept and flagged; in hard mode they are deleted and the main
 // memory absorbs their content.
 func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace string, opts ConsolidateOptions) (*ConsolidateResult, error) {
-	opts = mergeConsolidationConfig(s.consol, opts)
+	opts = mergeConsolidationConfig(s.loadConsolidationCfg(), opts)
 	opts = consolidateDefaults(opts)
 
 	resp, err := s.db.SearchMemory(types.MemorySearchRequest{

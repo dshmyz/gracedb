@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dshmyz/gracedb/pkg/types"
@@ -33,8 +34,10 @@ type Service struct {
 	strategy  RecallStrategy
 
 	// consol, when non-nil, supplies default consolidation config (injected via
-	// WithConsolidation). It enables optional automatic consolidation.
-	consol *ConsolidateOptions
+	// WithConsolidation) and enables optional automatic consolidation. Stored
+	// atomically so it can be hot-reloaded at runtime (ReplaceConsolidationConfig
+	// and the granular setters) without blocking concurrent reads.
+	consol atomic.Pointer[ConsolidateOptions]
 
 	// Auto-trigger bookkeeping. Guarded by autoMu.
 	autoMu            sync.Mutex
@@ -92,7 +95,7 @@ func WithRecallStrategy(s RecallStrategy) Option {
 // events. A zero cfg is stored as-is (no auto-trigger by default).
 func WithConsolidation(cfg ConsolidateOptions) Option {
 	return func(svc *Service) {
-		svc.consol = &cfg
+		svc.consol.Store(&cfg)
 	}
 }
 
@@ -116,6 +119,53 @@ func OnAutoConsolidateError(fn func(error, AutoConsolidateMeta)) Option {
 	return func(svc *Service) {
 		svc.onAutoConsolidateError = fn
 	}
+}
+
+// loadConsolidationCfg returns the current injected consolidation config, or
+// nil when none is set (consolidation falls back to manual per-call config).
+func (s *Service) loadConsolidationCfg() *ConsolidateOptions {
+	return s.consol.Load()
+}
+
+// ReplaceConsolidationConfig atomically replaces the injected consolidation
+// config, taking effect immediately for all subsequent consolidation runs
+// (manual and auto-triggered). A nil cfg disables automatic consolidation and
+// makes manual ConsolidateMemories fall back to explicit per-call config.
+// Safe to call concurrently with reads and with consolidation runs.
+func (s *Service) ReplaceConsolidationConfig(cfg *ConsolidateOptions) {
+	s.consol.Store(cfg)
+}
+
+// mutateConsolidationCfg applies a mutation to a shallow copy of the current
+// injected config and atomically stores the result. A nil base starts from a
+// zero ConsolidateOptions (which consolidateDefaults then fills on read).
+func (s *Service) mutateConsolidationCfg(mutate func(*ConsolidateOptions)) {
+	base := s.loadConsolidationCfg()
+	if base == nil {
+		base = &ConsolidateOptions{}
+	}
+	next := *base // shallow copy; no shared mutable pointers in the struct
+	mutate(&next)
+	s.consol.Store(&next)
+}
+
+// SetConsolidationThreshold updates the similarity threshold of the live
+// consolidation config, keeping the rest unchanged. Passing 0 restores the
+// default threshold on consolidateDefaults. Safe to call concurrently.
+func (s *Service) SetConsolidationThreshold(threshold float64) {
+	s.mutateConsolidationCfg(func(c *ConsolidateOptions) { c.SimilarityThreshold = threshold })
+}
+
+// SetConsolidationMainBy updates the main-memory selection strategy of the live
+// consolidation config, keeping the rest unchanged. Safe to call concurrently.
+func (s *Service) SetConsolidationMainBy(mainBy string) {
+	s.mutateConsolidationCfg(func(c *ConsolidateOptions) { c.MainBy = mainBy })
+}
+
+// SetConsolidationTrigger updates the auto-trigger config of the live
+// consolidation config, keeping the rest unchanged. Safe to call concurrently.
+func (s *Service) SetConsolidationTrigger(trig AutoTrigger) {
+	s.mutateConsolidationCfg(func(c *ConsolidateOptions) { c.Trigger = trig })
 }
 
 // IngestTranscript stores a transcript as episodic memory exchanges.

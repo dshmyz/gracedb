@@ -15,7 +15,7 @@ func newAutoService(now *time.Time, cfg *ConsolidateOptions) (*fakeDB, *Service)
 	svc := New(db, nil, nil)
 	svc.nowFunc = func() time.Time { return *now }
 	if cfg != nil {
-		svc.consol = cfg // simulate WithConsolidation
+		svc.consol.Store(cfg) // simulate WithConsolidation
 	}
 	return db, svc
 }
