@@ -227,6 +227,26 @@ svc := memoryflow.New(db, planner, extractor,
 - 同一 `scope:namespace` 桶在 `1 分钟` 内不重复合并（节流），避免写突发触发全量合并。
 - 自动合并失败被吞掉，不影响主写入路径（尽力而为）。
 
+**可观测性**——自动合并是静默后台行为，可用两个回调让"何时合并、合并了几条、是否被吞错了"变得可见：
+
+```go
+svc := memoryflow.New(db, planner, extractor,
+    memoryflow.WithConsolidation(cfg),
+    memoryflow.OnAutoConsolidate(func(r *memoryflow.AutoConsolidateResult) {
+        // 合并成功：r.Result 含 Clusters/Merged/Removed
+        // r.Meta 含触发来源与 UserID/Scope/Namespace
+    }),
+    memoryflow.OnAutoConsolidateError(func(err error, meta memoryflow.AutoConsolidateMeta) {
+        // 合并失败：err 是本被吞掉的错误；meta 含触发上下文
+    }),
+)
+```
+
+回调语义：
+- 成功回调收到实际 `ConsolidateResult` 与 `AutoConsolidateMeta`（`Event` 触发事件、`TriggerBy` 触发来源 `event`/`after_writes`、`UserID/Scope/Namespace`）。
+- 失败回调收到本被吞掉的错误——合并失败依然**不抛给写路径**，仅通过回调可见。
+- 两者都在自动触发锁**之外同步调用**（回调内勿再触发阻塞性写）；未注册（nil）时行为与无声自动合并完全一致。
+
 **合并后保留的双向链接**（重要）：
 - 主记忆记录 `merged_from: [subID...]`（来源可追溯，即使硬删子记忆）。
 - 子记忆记录 `merged_into: mainID`。

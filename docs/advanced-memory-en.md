@@ -226,6 +226,26 @@ Auto-trigger semantics:
 - The same `scope:namespace` bucket won't re-consolidate within `1 minute` (throttle), so write bursts don't trigger a full cluster+merge each time.
 - Auto-consolidation failures are swallowed and never affect the main write path (best-effort).
 
+**Observability** — auto-consolidation is silent background work; two callbacks make "when it merged, how much, and whether an error was swallowed" visible:
+
+```go
+svc := memoryflow.New(db, planner, extractor,
+    memoryflow.WithConsolidation(cfg),
+    memoryflow.OnAutoConsolidate(func(r *memoryflow.AutoConsolidateResult) {
+        // success: r.Result holds Clusters/Merged/Removed
+        // r.Meta holds trigger source and UserID/Scope/Namespace
+    }),
+    memoryflow.OnAutoConsolidateError(func(err error, meta memoryflow.AutoConsolidateMeta) {
+        // failure: err is the otherwise-swallowed error; meta is the trigger context
+    }),
+)
+```
+
+Callback semantics:
+- The success callback receives the real `ConsolidateResult` and `AutoConsolidateMeta` (`Event`, `TriggerBy` = `event`/`after_writes`, `UserID/Scope/Namespace`).
+- The error callback receives the otherwise-swallowed error — a merge failure still never fails the write path, it's only surfaced via the callback.
+- Both fire synchronously outside the auto-trigger lock (don't trigger a blocking write from inside); unregistered (nil) leaves behavior identical to silent auto-consolidation.
+
 **Bidirectional links preserved after merge** (important):
 - Main memory records `merged_from: [subID...]` (lineage stays traceable even after hard-deleting subs).
 - Sub-memories record `merged_into: mainID`.
