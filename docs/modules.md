@@ -19,7 +19,7 @@
 | `memory.go` | 记忆管理 API |
 | `session.go` | 会话/消息 API |
 | `doc.go` | 文档 API + Stats |
-| `toolbox.go` | GraphRAG 工具集（7 工具） |
+| `toolbox.go` | GraphRAG 工具集（15 工具） |
 | `backup.go` | 备份/恢复 |
 | `trace.go` | OpenTelemetry span + metrics |
 | `testutil.go` | 测试工具（mockEmbedder, testDB） |

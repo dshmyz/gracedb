@@ -17,7 +17,7 @@ Main entry point. The `DB` struct aggregates all subsystem capabilities. Callers
 | `memory.go` | Memory management API |
 | `session.go` | Session/message API with AutoRetain integration |
 | `doc.go` | Document API + Stats |
-| `toolbox.go` | GraphRAG toolbox (9 tools) |
+| `toolbox.go` | GraphRAG toolbox (15 tools) |
 | `backup.go` | Backup/restore |
 | `trace.go` | OpenTelemetry spans + metrics |
 | `testutil.go` | Test utilities (mockEmbedder, testDB) |

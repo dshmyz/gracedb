@@ -35,8 +35,8 @@ func (t *GraphRAGToolbox) Definitions() []mcp.ToolDef {
 	return []mcp.ToolDef{
 		{Name: "search_knowledge", Description: "Search durable knowledge by query", InputSchema: map[string]any{"query": "string", "top_k": "int"}},
 		{Name: "save_knowledge", Description: "Save a knowledge item with content", InputSchema: map[string]any{"knowledge_id": "string", "content": "string"}},
-		{Name: "search_memory", Description: "Search memories in a scope bucket", InputSchema: map[string]any{"query": "string", "scope": "string"}},
-		{Name: "save_memory", Description: "Save a memory with scope", InputSchema: map[string]any{"memory_id": "string", "content": "string", "scope": "string"}},
+		{Name: "search_memory", Description: "Search memories in a scope bucket", InputSchema: map[string]any{"query": "string", "scope": "string", "user_id": "string", "session_id": "string", "namespace": "string", "top_k": "int"}},
+		{Name: "save_memory", Description: "Save a memory with scope", InputSchema: map[string]any{"memory_id": "string", "content": "string", "scope": "string", "user_id": "string", "session_id": "string", "namespace": "string"}},
 		{Name: "expand_graph", Description: "Expand a graph neighborhood around nodes", InputSchema: map[string]any{"node_ids": "[]string", "max_depth": "int"}},
 		{Name: "recall_knowledge_memory", Description: "Fused recall across memory and knowledge", InputSchema: map[string]any{"query": "string", "top_k": "int"}},
 		{Name: "reflect", Description: "Synthesize retrieved context into structured reflection", InputSchema: map[string]any{"query": "string", "top_k": "int"}},
@@ -143,12 +143,22 @@ func (t *GraphRAGToolbox) callSearchMemory(payload map[string]any) (any, error) 
 		return nil, fmt.Errorf("query is required")
 	}
 	scope, _ := payload["scope"].(string)
+	userID, _ := payload["user_id"].(string)
+	sessionID, _ := payload["session_id"].(string)
+	namespace, _ := payload["namespace"].(string)
 	topK, _ := payload["top_k"].(int)
 	if topK <= 0 {
 		topK = 5
 	}
 
-	resp, err := t.db.SearchMemory(types.MemorySearchRequest{Query: query, Scope: scope, TopK: topK})
+	resp, err := t.db.SearchMemory(types.MemorySearchRequest{
+		Query:     query,
+		Scope:     scope,
+		UserID:    userID,
+		SessionID: sessionID,
+		Namespace: namespace,
+		TopK:      topK,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +180,18 @@ func (t *GraphRAGToolbox) callSaveMemory(payload map[string]any) (any, error) {
 		return nil, fmt.Errorf("content is required")
 	}
 	scope, _ := payload["scope"].(string)
+	userID, _ := payload["user_id"].(string)
+	sessionID, _ := payload["session_id"].(string)
 	namespace, _ := payload["namespace"].(string)
 
-	record, err := t.db.SaveMemory(types.MemorySaveRequest{MemoryID: memoryID, Content: content, Scope: scope, Namespace: namespace})
+	record, err := t.db.SaveMemory(types.MemorySaveRequest{
+		MemoryID:  memoryID,
+		Content:   content,
+		Scope:     scope,
+		UserID:    userID,
+		SessionID: sessionID,
+		Namespace: namespace,
+	})
 	if err != nil {
 		return nil, err
 	}

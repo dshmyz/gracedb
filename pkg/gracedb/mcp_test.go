@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 
+	"github.com/dshmyz/gracedb/pkg/graph"
 	"github.com/dshmyz/gracedb/pkg/mcp"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
@@ -253,5 +255,88 @@ func errCode(t *testing.T, e any) int {
 		return int(c)
 	default:
 		return 0
+	}
+}
+
+// TestMCPServer_CallEveryTool drives every registered business tool through the
+// real tools/call path via the simulated client, asserting each round-trips to a
+// non-error content result. This expands the capability matrix beyond the single
+// save_memory call exercised by the handshake test to full tool coverage.
+func TestMCPServer_CallEveryTool(t *testing.T) {
+	db := testDBWithEmbedder(t, 8)
+	defer db.Close()
+
+	// Seed data so query/list tools return real content rather than empty stubs.
+	if _, err := db.CreateCollection("tbx-c"); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	if _, err := db.SaveKnowledge("tbx-c", "k-1", "Go", "Go is a compiled language", types.KnowledgeSaveRequest{}); err != nil {
+		t.Fatalf("save knowledge: %v", err)
+	}
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID: "tbx-mem", Content: "user likes Go", Scope: "user", UserID: "u1",
+	}); err != nil {
+		t.Fatalf("save memory: %v", err)
+	}
+	// A global-scope memory so the consolidate tool's reflection (which carries
+	// no user/session context) has real content to reflect on.
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID: "tbx-mem-g", Content: "Go is a compiled and concurrency-first language", Scope: "global",
+	}); err != nil {
+		t.Fatalf("save global memory: %v", err)
+	}
+	if err := db.Graph().UpsertNode(&graph.GraphNode{ID: "tbx-node", Type: "topic", Properties: map[string]string{"name": "Go"}}); err != nil {
+		t.Fatalf("upsert node: %v", err)
+	}
+
+	srv := db.MCPServer()
+	serverTransport, clientTransport, clientRW, clientW := newPipePair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx, serverTransport) }()
+	t.Cleanup(func() { clientW.Close(); <-errCh })
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"search_knowledge", map[string]any{"query": "Go", "collection": "tbx-c", "top_k": 3}},
+		{"save_knowledge", map[string]any{"collection": "tbx-c", "knowledge_id": "k-2", "title": "Rust", "content": "Rust is safe"}},
+		{"search_memory", map[string]any{"query": "Go", "scope": "user", "user_id": "u1", "top_k": 3}},
+		{"save_memory", map[string]any{"memory_id": "tbx-mem2", "content": "remembered", "scope": "user", "user_id": "u1"}},
+		{"expand_graph", map[string]any{"node_ids": []any{"tbx-node"}, "max_depth": 1}},
+		{"recall_knowledge_memory", map[string]any{"query": "Go", "top_k": 3}},
+		{"reflect", map[string]any{"query": "Go", "top_k": 3}},
+		{"consolidate", map[string]any{"query": "Go", "promote": false}},
+		{"build_context", map[string]any{"query": "Go", "max_chars": 200}},
+		{"vector_search", map[string]any{"collection": "tbx-c", "query": "Go", "query_vector": []any{1, 0, 0, 0, 0, 0, 0, 0}, "top_k": 3}},
+		{"list_collections", map[string]any{}},
+		{"graph_query", map[string]any{"node_id": "tbx-node", "direction": "any", "max_depth": 1}},
+		{"sparql_query", map[string]any{"query": "ASK { <s> <p> <o> }"}},
+		{"list_memories", map[string]any{"scope": "user", "user_id": "u1", "top_k": 10}},
+		{"knowledge_summary", map[string]any{"collection": "tbx-c", "query": "Go", "top_k": 3}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := mcpSend(t, clientTransport, clientRW, map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": tc.name, "arguments": tc.args},
+			})
+			if e, hasErr := resp["error"]; hasErr {
+				t.Fatalf("tools/call %s returned error: %v", tc.name, e)
+			}
+			res := resp["result"].(map[string]any)
+			if isErr, _ := res["isError"].(bool); isErr {
+				t.Fatalf("tools/call %s reported isError=true", tc.name)
+			}
+			content := res["content"].([]any)
+			first := content[0].(map[string]any)
+			text, _ := first["text"].(string)
+			if strings.TrimSpace(text) == "" {
+				t.Errorf("tools/call %s produced empty result text", tc.name)
+			}
+		})
 	}
 }

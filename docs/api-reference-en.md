@@ -76,7 +76,7 @@ Returns the Quick helper for simplified operations.
 
 ### `(*DB).GraphRAGTools() *GraphRAGToolbox`
 
-Returns the GraphRAG toolbox for LLM orchestration (9 tools).
+Returns the GraphRAG toolbox for LLM orchestration (15 tools).
 
 ### `(*DB).NewMCPServer(name, version string) *mcp.Server`
 

@@ -40,7 +40,7 @@ gracedb/
     │   ├── memory.go        # Memory API
     │   ├── session.go       # Session API
     │   ├── doc.go           # Document API + Stats
-    │   ├── toolbox.go       # GraphRAG 工具集定义 (7 工具)
+    │   ├── toolbox.go       # GraphRAG 工具集定义 (15 工具)
     │   ├── testutil.go      # 测试工具 (mockEmbedder, testDB)
     │   ├── backup.go        # 备份/恢复 API
     │   └── trace.go         # OpenTelemetry span + metrics
