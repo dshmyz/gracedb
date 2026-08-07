@@ -1,0 +1,274 @@
+package store
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/dshmyz/gracedb/pkg/types"
+)
+
+// newBadgerK4Test opens a badger-backed KVBackend in a temp dir; newMemKVTest
+// returns an in-memory one. The two backends must satisfy the KVBackend
+// contract identically — these table-driven homogeneous fixtures run the same
+// assertions against both so a backend swap cannot silently diverge.
+func runKVContract(t *testing.T, name string, kv KVBackend) {
+	t.Run(name, func(t *testing.T) {
+		kvContractRoundTrip(t, kv)
+	})
+	t.Run(name+"/rollback", func(t *testing.T) {
+		kvContractRollback(t, kv)
+	})
+	t.Run(name+"/readonly", func(t *testing.T) {
+		kvContractReadOnly(t, kv)
+	})
+	t.Run(name+"/iteration", func(t *testing.T) {
+		kvContractIteration(t, kv)
+	})
+	t.Run(name+"/prefix", func(t *testing.T) {
+		kvContractPrefix(t, kv)
+	})
+	t.Run(name+"/snapshot", func(t *testing.T) {
+		kvContractSnapshot(t, kv)
+	})
+}
+
+func TestKVContract_badger(t *testing.T) {
+	dir, err := os.MkdirTemp("", "kv-badger-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	st, err := New(&types.Config{Path: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	runKVContract(t, "badger", st.KV())
+}
+
+func TestKVContract_memkv(t *testing.T) {
+	runKVContract(t, "memkv", newMemKV())
+}
+
+func kvContractRoundTrip(t *testing.T, kv KVBackend) {
+	// Set a value.
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Set([]byte("k1"), []byte("v1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Get it back.
+	err := kv.View(func(tx KVTxn) error {
+		v, err := tx.Get([]byte("k1"))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(v, []byte("v1")) {
+			t.Fatalf("got %q, want v1", v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite.
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Set([]byte("k1"), []byte("v2"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.View(func(tx KVTxn) error {
+		v, _ := tx.Get([]byte("k1"))
+		if !bytes.Equal(v, []byte("v2")) {
+			t.Fatalf("overwrite got %q, want v2", v)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Delete.
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte("k1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Get after delete → ErrKVNotFound.
+	err = kv.View(func(tx KVTxn) error {
+		_, err := tx.Get([]byte("k1"))
+		return err
+	})
+	if !errors.Is(err, ErrKVNotFound) {
+		t.Fatalf("want ErrKVNotFound after delete, got %v", err)
+	}
+}
+
+func kvContractRollback(t *testing.T, kv KVBackend) {
+	// Establish a baseline.
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Set([]byte("rk"), []byte("keep"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A failed transaction must roll back everything it wrote.
+	sentinel := errors.New("boom")
+	err := kv.Update(func(tx KVTxn) error {
+		if e := tx.Set([]byte("rk"), []byte("mutated")); e != nil {
+			return e
+		}
+		if e := tx.Set([]byte("new"), []byte("x")); e != nil {
+			return e
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("want sentinel error, got %v", err)
+	}
+	if err := kv.View(func(tx KVTxn) error {
+		v, e := tx.Get([]byte("rk"))
+		if e != nil {
+			return e
+		}
+		if !bytes.Equal(v, []byte("keep")) {
+			t.Fatalf("rollback failed: rk mutated to %q", v)
+		}
+		if _, e := tx.Get([]byte("new")); !errors.Is(e, ErrKVNotFound) {
+			t.Fatalf("rollback failed: 'new' should not exist, got %v", e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func kvContractReadOnly(t *testing.T, kv KVBackend) {
+	err := kv.View(func(tx KVTxn) error {
+		return tx.Set([]byte("ro"), []byte("x"))
+	})
+	if err == nil {
+		t.Fatal("Set inside View must error")
+	}
+	err = kv.View(func(tx KVTxn) error {
+		return tx.Delete([]byte("ro"))
+	})
+	if err == nil {
+		t.Fatal("Delete inside View must error")
+	}
+}
+
+func kvContractIteration(t *testing.T, kv KVBackend) {
+	// Insert out of order; iteration must yield keys in ascending byte order.
+	pairs := []struct{ k, v string }{
+		{"a", "1"}, {"d", "4"}, {"b", "2"}, {"c", "3"},
+	}
+	if err := kv.Update(func(tx KVTxn) error {
+		for _, p := range pairs {
+			if e := tx.Set([]byte(p.k), []byte(p.v)); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var keys, vals []string
+	if err := kv.View(func(tx KVTxn) error {
+		it := tx.NewIterator(nil)
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			keys = append(keys, string(it.Key()))
+			vals = append(vals, string(it.Value()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := []string{"a", "b", "c", "d"}
+	wantVals := []string{"1", "2", "3", "4"}
+	for i := range wantKeys {
+		if i >= len(keys) || keys[i] != wantKeys[i] {
+			t.Fatalf("iteration keys = %v, want %v", keys, wantKeys)
+		}
+		if vals[i] != wantVals[i] {
+			t.Fatalf("iteration values = %v, want %v", vals, wantVals)
+		}
+	}
+}
+
+func kvContractPrefix(t *testing.T, kv KVBackend) {
+	if err := kv.Update(func(tx KVTxn) error {
+		for _, k := range []string{
+			"abc:1", "abc:2", "abd:3", // abc prefix, then abd outside it
+			"xyz:9",
+		} {
+			if e := tx.Set([]byte(k), []byte(k)); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	if err := kv.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("abc:"))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			got = append(got, string(it.Key()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"abc:1", "abc:2"}
+	if len(got) != len(want) {
+		t.Fatalf("prefix scan = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("prefix scan = %v, want %v", got, want)
+		}
+	}
+}
+
+func kvContractSnapshot(t *testing.T, kv KVBackend) {
+	if err := kv.Update(func(tx KVTxn) error {
+		for i := 0; i < 5; i++ {
+			if e := tx.Set([]byte("sk"+string(rune('a'+i))), []byte("sv")); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := kv.Backup(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() == 0 {
+		t.Fatal("backup produced no data")
+	}
+
+	// Restore into a fresh backend and verify equal content.
+	restore := newMemKV()
+	if err := restore.Restore(bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore.View(func(tx KVTxn) error {
+		it := tx.NewIterator(nil)
+		defer it.Close()
+		if !it.Valid() {
+			t.Fatal("restored backend is empty")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

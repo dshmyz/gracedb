@@ -8,26 +8,48 @@ import (
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
-func newTestGraphStore(t *testing.T) *GraphStore {
-	dir, err := os.MkdirTemp("", "graph-test-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+// gradi backend providers for the homogeneous fixture: the same graph suite is
+// run against the default badger backend and against the in-memory engine so a
+// storage swap cannot silently change graph semantics.
+var graphBackends = map[string]func(t *testing.T) *GraphStore{
+	"badger": func(t *testing.T) *GraphStore {
+		dir, err := os.MkdirTemp("", "graph-test-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
 
-	// Open a badger-backed KVBackend via the store layer (default backend).
-	st, err := store.New(&types.Config{Path: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-
-	return NewGraphStore(st.KV())
+		st, err := store.New(&types.Config{Path: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return NewGraphStore(st.KV())
+	},
+	"memkv": func(t *testing.T) *GraphStore {
+		return NewGraphStore(store.NewMemKV())
+	},
 }
 
-func TestUpsertAndGetNode(t *testing.T) {
-	g := newTestGraphStore(t)
+// TestGraphStore_badger runs the graph suite on the default badger backend.
+func TestGraphStore_badger(t *testing.T) { runGraphSuite(t, graphBackends["badger"]) }
 
+// TestGraphStore_memkv runs the same graph suite on the in-memory backend.
+func TestGraphStore_memkv(t *testing.T) { runGraphSuite(t, graphBackends["memkv"]) }
+
+// Each test obtains a fresh store from the provider so cases stay isolated.
+func runGraphSuite(t *testing.T, make func(*testing.T) *GraphStore) {
+	t.Run("upsertAndGetNode", func(t *testing.T) { testUpsertAndGetNode(t, make(t)) })
+	t.Run("upsertAndGetEdge", func(t *testing.T) { testUpsertAndGetEdge(t, make(t)) })
+	t.Run("getNeighbors", func(t *testing.T) { testGetNeighbors(t, make(t)) })
+	t.Run("getNeighborsOutInBoth", func(t *testing.T) { testGetNeighborsOutInBoth(t, make(t)) })
+	t.Run("deleteNodeCleansTypeIndex", func(t *testing.T) { testDeleteNodeCleansTypeIndex(t, make(t)) })
+	t.Run("deleteNode", func(t *testing.T) { testDeleteNode(t, make(t)) })
+	t.Run("bfs", func(t *testing.T) { testBFS(t, make(t)) })
+	t.Run("shortestPath", func(t *testing.T) { testShortestPath(t, make(t)) })
+}
+
+func testUpsertAndGetNode(t *testing.T, g *GraphStore) {
 	node := &GraphNode{
 		ID:   "node-1",
 		Type: "person",
@@ -52,9 +74,7 @@ func TestUpsertAndGetNode(t *testing.T) {
 	}
 }
 
-func TestUpsertAndGetEdge(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testUpsertAndGetEdge(t *testing.T, g *GraphStore) {
 	_ = g.UpsertNode(&GraphNode{ID: "a", Type: "person"})
 	_ = g.UpsertNode(&GraphNode{ID: "b", Type: "person"})
 
@@ -82,9 +102,7 @@ func TestUpsertAndGetEdge(t *testing.T) {
 	}
 }
 
-func TestGetNeighbors(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testGetNeighbors(t *testing.T, g *GraphStore) {
 	_ = g.UpsertNode(&GraphNode{ID: "center", Type: "hub"})
 	_ = g.UpsertNode(&GraphNode{ID: "n1", Type: "leaf"})
 	_ = g.UpsertNode(&GraphNode{ID: "n2", Type: "leaf"})
@@ -104,9 +122,7 @@ func TestGetNeighbors(t *testing.T) {
 	}
 }
 
-func TestGetNeighbors_outInBoth(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testGetNeighborsOutInBoth(t *testing.T, g *GraphStore) {
 	// A --e1--> B ; C --e2--> A
 	_ = g.UpsertNode(&GraphNode{ID: "A"})
 	_ = g.UpsertNode(&GraphNode{ID: "B"})
@@ -154,9 +170,7 @@ func TestGetNeighbors_outInBoth(t *testing.T) {
 	}
 }
 
-func TestDeleteNode_cleansTypeIndex(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testDeleteNodeCleansTypeIndex(t *testing.T, g *GraphStore) {
 	_ = g.UpsertNode(&GraphNode{ID: "A"})
 	_ = g.UpsertNode(&GraphNode{ID: "B"})
 	_ = g.UpsertEdge(&GraphEdge{ID: "e1", FromNodeID: "A", ToNodeID: "B", Type: "rel"})
@@ -209,9 +223,7 @@ func scanTypeIndexKeys(g *GraphStore) []string {
 	return out
 }
 
-func TestDeleteNode(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testDeleteNode(t *testing.T, g *GraphStore) {
 	_ = g.UpsertNode(&GraphNode{ID: "to-del", Type: "temp"})
 	_ = g.UpsertNode(&GraphNode{ID: "other", Type: "temp"})
 	_ = g.UpsertEdge(&GraphEdge{ID: "e-del", FromNodeID: "to-del", ToNodeID: "other", Type: "x"})
@@ -232,9 +244,7 @@ func TestDeleteNode(t *testing.T) {
 	}
 }
 
-func TestBFS(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testBFS(t *testing.T, g *GraphStore) {
 	// Create a chain: A -> B -> C -> D
 	_ = g.UpsertNode(&GraphNode{ID: "A"})
 	_ = g.UpsertNode(&GraphNode{ID: "B"})
@@ -271,9 +281,7 @@ func edgeIDsOf(edges []*GraphEdge) []string {
 	return ids
 }
 
-func TestShortestPath(t *testing.T) {
-	g := newTestGraphStore(t)
-
+func testShortestPath(t *testing.T, g *GraphStore) {
 	_ = g.UpsertNode(&GraphNode{ID: "start"})
 	_ = g.UpsertNode(&GraphNode{ID: "mid"})
 	_ = g.UpsertNode(&GraphNode{ID: "end"})

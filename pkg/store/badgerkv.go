@@ -47,15 +47,48 @@ func (b *badgerKV) Close() error {
 	return b.db.Close()
 }
 
-// Backup streams a consistent snapshot to w.
+// Backup streams a consistent snapshot to w in the shared KVBackend snapshot
+// format (protocol-agnostic: independent of the underlying engine).
 func (b *badgerKV) Backup(w io.Writer) error {
-	_, err := b.db.Backup(w, 0)
-	return err
+	var entries []kvEntry
+	err := b.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			item := it.Item()
+			val, err := item.ValueCopy(nil)
+			if err != nil {
+				return err
+			}
+			entries = append(entries, kvEntry{key: item.KeyCopy(nil), value: val})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return writeKVSnapshot(w, entries)
 }
 
-// Restore loads a snapshot previously written by Backup.
+// Restore loads a snapshot previously written by Backup in the shared format,
+// merging into the existing data.
 func (b *badgerKV) Restore(r io.Reader) error {
-	return b.db.Load(r, 1)
+	entries, err := readKVSnapshot(r)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	return b.db.Update(func(txn *badger.Txn) error {
+		for _, e := range entries {
+			if err := txn.Set(e.key, e.value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // badgerTxn adapts a *badger.Txn to the KVTxn interface.
