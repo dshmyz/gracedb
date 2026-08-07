@@ -128,6 +128,32 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 		return s.filterAndLimit(collectionID, pairs, opts, limit)
 	}
 
+	// Lazy index recovery: if no usable in-memory index is present (e.g. the
+	// caller never called LoadIndex after opening the DB), build it on the fly
+	// from the stored snapshot or directly from vectors before falling back to
+	// a full scan. This removes the performance trap of accidentally searching
+	// a cold collection. The index is kept in memory for subsequent searches.
+	if s.maybeLoadIndex(collectionID) {
+		if idx, ok := s.indexes[collectionID]; ok && idx.Len() > 0 {
+			fetchK := opts.TopK
+			if hasFilter {
+				fetchK = idx.Len()
+			}
+			searchResults, err := idx.Search(query, fetchK)
+			if err != nil {
+				return nil, err
+			}
+			if len(searchResults) == 0 {
+				return nil, nil
+			}
+			pairs := make([]pair, 0, len(searchResults))
+			for _, r := range searchResults {
+				pairs = append(pairs, pair{r.ID, r.Score})
+			}
+			return s.filterAndLimit(collectionID, pairs, opts, limit)
+		}
+	}
+
 	// Fallback: flat scan from Badger.
 	vectors, err := s.ReadVectors(collectionID)
 	if err != nil {
@@ -356,6 +382,37 @@ func rrfFusion(s *BadgerStore, collectionID string, vectorResults, ftsResults []
 		}
 	}
 	return results
+}
+
+// maybeLoadIndex attempts to populate an in-memory vector index for a
+// collection ID if one is not already loaded. It resolves the collection name
+// from the ID, so callers working with a collectionID can trigger the same
+// snapshot-or-rebuild recovery as LoadIndex without holding the name. It
+// returns true if a usable index became available; false when there is nothing
+// to load (no collection / no vectors) or the load failed (in which case the
+// caller should fall back to a flat scan).
+func (s *BadgerStore) maybeLoadIndex(collectionID string) bool {
+	s.mu.RLock()
+	_, ok := s.indexes[collectionID]
+	s.mu.RUnlock()
+	if ok {
+		return true
+	}
+
+	coll, err := s.GetCollectionByID(collectionID)
+	if err != nil {
+		return false
+	}
+	// LoadIndex takes a collection name; failures here are non-fatal because a
+	// flat scan remains the safe fallback.
+	if err := s.LoadIndex(coll.Name); err != nil {
+		return false
+	}
+
+	s.mu.RLock()
+	idx, ok := s.indexes[collectionID]
+	s.mu.RUnlock()
+	return ok && idx != nil && idx.Len() > 0
 }
 
 // LoadIndex builds an in-memory index for a collection, loading from snapshot or rebuilding.

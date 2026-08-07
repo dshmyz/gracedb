@@ -31,7 +31,7 @@ OpenTelemetry hooks.
 | LLM Reflect | Built-in reflection is rule-based; callers can inject LLM reflectors. |
 | SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, and LIMIT; full SPARQL 1.1 (UNION, OPTIONAL, aggregates) is not yet supported. |
 | GraphRAG workflows | Useful pipeline primitives, not a full managed RAG product. |
-| Index recovery | Stored vectors are durable and searchable after reopen; production deployments should still add crash/recovery validation for their workload. |
+| Index recovery | Stored vectors are durable and searchable after reopen; indexes load lazily on first search (from snapshot or rebuilt from vectors), auto-rebuilding from vectors if a snapshot is corrupt; production deployments should still add crash/recovery validation for their workload. |
 
 ## Documentation
 
@@ -47,7 +47,7 @@ OpenTelemetry hooks.
 
 ## Features
 
-- **Vector Search** — HNSW / IVF / Flat / LSH indexes with cosine similarity
+- **Vector Search** — HNSW / IVF / Flat / LSH indexes with cosine similarity; HNSW falls back to an exact scan on small collections for deterministic results
 - **Full-Text Search** — Chinese segmentation + stop words + Levenshtein fuzzy + RRF hybrid fusion
 - **Knowledge Storage** — auto-chunking + FTS indexing + document-level aggregation
 - **Agent Memory** — scope/namespace/TTL isolation with semantic + lexical hybrid retrieval
@@ -371,7 +371,7 @@ db2.Restore("/tmp/backup.db")
 ## Index Management
 
 ```go
-// Load index (from snapshot or rebuild) — call on startup
+// Preload index (from snapshot or rebuild) — optional
 db.LoadIndex("docs")
 
 // Save index snapshot
@@ -381,7 +381,10 @@ db.SaveIndex("docs")
 db.RebuildIndex("docs")
 ```
 
-**Important**: Call `LoadIndex` after startup, otherwise search falls back to full scan (correct but slow).
+Vector indexes are loaded **lazily**: the first search on a collection auto-builds
+the in-memory index from its persisted snapshot (or rebuilds from stored vectors),
+so forgetting to call `LoadIndex` no longer silently degrades to a slow full scan.
+`LoadIndex` is only needed if you want the index warm before the first query.
 
 ## Storage Key Format
 

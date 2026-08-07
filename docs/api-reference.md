@@ -525,6 +525,9 @@ server.RunStdio(context.Background())
 
 为集合加载内存向量索引。优先从 Badger 快照恢复，失败则从向量重建。
 
+> **可选**：索引为惰性加载，首次搜索某集合会自动构建索引（快照或从向量重建），
+> 仅在想于首次查询前预热索引时才需显式调用 `LoadIndex`。
+
 ### `(*DB).SaveIndex(collectionName string) error`
 
 将内存索引快照持久化到 Badger。

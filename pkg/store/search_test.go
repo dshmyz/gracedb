@@ -23,7 +23,9 @@ func TestVectorSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Search for a vector similar to [1, 0, 0].
+	// Search for a vector similar to [1, 0, 0]. Cold collections are indexed
+	// lazily on first search, and HNSW falls back to an exact scan below a size
+	// threshold, so the exact top-2 are returned deterministically.
 	results, err := s.Search("test", []float32{1, 0, 0}, types.SearchOptions{
 		TopK:            2,
 		UseVectorSearch: true,

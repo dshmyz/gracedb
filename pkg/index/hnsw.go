@@ -262,10 +262,22 @@ func (h *HNSW) selectNeighbors(candidates map[string]float32, m int) map[string]
 	return result
 }
 
+// hnswExactScanThreshold is the collection size below which HNSW skips its
+// approximate greedy search and returns exact results via a linear scan. On
+// such small graphs the hierarchical navigable structure is too sparse for the
+// greedy descent to reliably find the true k-NN (it can even miss a query
+// vector stored verbatim), so brute force is both correct and cheaper.
+const hnswExactScanThreshold = 64
+
 // Search queries the index for the topK nearest neighbors.
 func (h *HNSW) Search(query []float32, topK int) ([]SearchResult, error) {
 	if h.enter == "" || len(h.vectors) == 0 {
 		return nil, nil
+	}
+
+	// Exact fallback for small collections (see hnswExactScanThreshold).
+	if len(h.vectors) < hnswExactScanThreshold {
+		return h.exactScan(query, topK), nil
 	}
 
 	// Navigate down layers to find entry point for layer 0
@@ -309,6 +321,31 @@ func (h *HNSW) Search(query []float32, topK int) ([]SearchResult, error) {
 		results[i] = SearchResult{ID: p.id, Score: p.score}
 	}
 	return results, nil
+}
+
+// exactScan returns the topK nearest vectors to query by scoring every stored
+// vector — the deterministic brute-force counterpart used below
+// hnswExactScanThreshold where the approximate graph is not reliable.
+func (h *HNSW) exactScan(query []float32, topK int) []SearchResult {
+	type pair struct {
+		id    string
+		score float32
+	}
+	pairs := make([]pair, 0, len(h.vectors))
+	for id, vec := range h.vectors {
+		pairs = append(pairs, pair{id, h.similarityVec(query, vec)})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].score > pairs[j].score
+	})
+	if len(pairs) > topK {
+		pairs = pairs[:topK]
+	}
+	results := make([]SearchResult, len(pairs))
+	for i, p := range pairs {
+		results[i] = SearchResult{ID: p.id, Score: p.score}
+	}
+	return results
 }
 
 func (h *HNSW) searchLayerVec(query []float32, start string, ef int) map[string]float32 {

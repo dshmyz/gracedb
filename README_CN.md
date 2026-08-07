@@ -18,7 +18,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 | LLM Reflect | 内置为规则版，调用方可注入 LLM reflector。 |
 | SPARQL | SELECT/ASK 支持 FILTER（比较）、ORDER BY 与 LIMIT；尚不支持完整 SPARQL 1.1（UNION、OPTIONAL、聚合等）。 |
 | GraphRAG 工作流 | 提供可组合流水线原语，不是完整托管 RAG 产品。 |
-| 索引恢复 | 向量持久化后重启可检索；生产场景仍建议按负载补充崩溃/恢复验证。 |
+| 索引恢复 | 向量持久化后重启可检索；索引首次搜索时惰性加载（快照或从向量重建），快照损坏时自动从向量重建；生产场景仍建议按负载补充崩溃/恢复验证。 |
 
 ---
 
@@ -299,12 +299,12 @@ db2.Restore("/tmp/backup.db")
 ## 索引管理
 
 ```go
-db.LoadIndex("docs")   // 启动后加载索引
+db.LoadIndex("docs")   // 预热索引（可选）
 db.SaveIndex("docs")   // 持久化索引快照
 db.RebuildIndex("docs") // 重建 FTS 索引
 ```
 
-**注意**：应用启动后需调用 `LoadIndex`，否则搜索会回退到全量扫描（正确但慢）。
+向量索引为**惰性加载**：首次搜索某集合时会在内存中自动根据持久化快照构建索引（或从存储向量重建），因此忘记调用 `LoadIndex` 不会静默退化为慢速全量扫描。仅当希望首次查询前索引已就绪时才需要 `LoadIndex`。
 
 ## 示例
 
