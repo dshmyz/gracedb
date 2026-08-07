@@ -117,15 +117,33 @@ type Server struct {
 	name    string
 	version string
 	tools   map[string]*Tool
-	mu      sync.RWMutex
+	// resources is keyed by URI.
+	resources map[string]*Resource
+	// prompts is keyed by prompt name.
+	prompts map[string]*Prompt
+
+	// enableTools/enableResources/enablePrompts gate which capability clusters
+	// are advertised in the initialize handshake. NewServer enables all three;
+	// FromToolbox enables only tools (backward compatibility).
+	enableTools     bool
+	enableResources bool
+	enablePrompts   bool
+
+	mu sync.RWMutex
 }
 
-// NewServer creates a new MCP server.
+// NewServer creates a new MCP server with all capability clusters (tools,
+// resources and prompts) enabled. Use FromToolbox for a tools-only server.
 func NewServer(name, version string) *Server {
 	return &Server{
-		name:    name,
-		version: version,
-		tools:   make(map[string]*Tool),
+		name:            name,
+		version:         version,
+		tools:           make(map[string]*Tool),
+		resources:       make(map[string]*Resource),
+		prompts:         make(map[string]*Prompt),
+		enableTools:     true,
+		enableResources: true,
+		enablePrompts:   true,
 	}
 }
 
@@ -151,13 +169,25 @@ func (s *Server) HandleRequest(ctx context.Context, req map[string]any) (map[str
 	switch method {
 	case "initialize":
 		return s.handleInitialize(id)
+	case "notifications/initialized":
+		return s.handleInitialized(id)
 	case "tools/list":
 		return s.handleToolsList(id)
 	case "tools/call":
 		params, _ := req["params"].(map[string]any)
 		return s.handleToolCall(ctx, id, params)
+	case "resources/list":
+		return s.handleResourcesList(id)
+	case "resources/read":
+		params, _ := req["params"].(map[string]any)
+		return s.handleResourceRead(ctx, id, params)
+	case "prompts/list":
+		return s.handlePromptsList(id)
+	case "prompts/get":
+		params, _ := req["params"].(map[string]any)
+		return s.handlePromptGet(ctx, id, params)
 	default:
-		return makeError(id, -32601, fmt.Sprintf("method not found: %s", method)), nil
+		return makeError(id, CodeMethodNotFound, fmt.Sprintf("method not found: %s", method)), nil
 	}
 }
 
@@ -196,7 +226,11 @@ func (s *Server) Serve(ctx context.Context, t Transport) error {
 
 		resp, err := s.HandleRequest(ctx, req)
 		if err != nil {
-			resp = makeError(req["id"], -32603, err.Error())
+			resp = makeError(req["id"], CodeInternalError, err.Error())
+		}
+		if resp == nil {
+			// A notification (no id, no result) is acknowledged silently.
+			continue
 		}
 		if err := t.Write(toJSON(resp)); err != nil {
 			select {
@@ -223,13 +257,18 @@ type ToolDef struct {
 }
 
 // FromToolbox creates an MCP server from a toolbox.
+// Bare-map input schemas in the tool definitions are normalized to legal JSON
+// Schema. The resulting server advertises only the tools capability (matching
+// the historical behavior).
 func FromToolbox(name, version string, tools []ToolDef, call func(ctx context.Context, name string, args map[string]any) (any, error)) *Server {
 	s := NewServer(name, version)
+	s.enableResources = false
+	s.enablePrompts = false
 	for _, td := range tools {
 		tool := &Tool{
 			Name:        td.Name,
 			Description: td.Description,
-			InputSchema: td.InputSchema,
+			InputSchema: NormalizeSchema(td.InputSchema, nil),
 			Handler: func(ctx context.Context, args map[string]any) (any, error) {
 				return call(ctx, td.Name, args)
 			},
@@ -241,14 +280,20 @@ func FromToolbox(name, version string, tools []ToolDef, call func(ctx context.Co
 
 func (s *Server) handleInitialize(id any) (map[string]any, error) {
 	s.mu.RLock()
-	toolCount := len(s.tools)
+	hasTools := s.enableTools
+	hasResources := s.enableResources
+	hasPrompts := s.enablePrompts
 	s.mu.RUnlock()
 
-	caps := map[string]any{
-		"tools": map[string]any{},
-	}
-	if toolCount > 0 {
+	caps := map[string]any{}
+	if hasTools {
 		caps["tools"] = map[string]any{}
+	}
+	if hasResources {
+		caps["resources"] = map[string]any{}
+	}
+	if hasPrompts {
+		caps["prompts"] = map[string]any{}
 	}
 
 	return map[string]any{
@@ -262,6 +307,145 @@ func (s *Server) handleInitialize(id any) (map[string]any, error) {
 				"version": s.version,
 			},
 		},
+	}, nil
+}
+
+// handleInitialized acknowledges the client's initialized notification.
+// It is a notification (no id), so it returns a nil response that the serving
+// loop skips writing.
+func (s *Server) handleInitialized(_ any) (map[string]any, error) {
+	return nil, nil
+}
+
+func (s *Server) handleResourcesList(id any) (map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	resources := make([]map[string]any, 0, len(s.resources))
+	for _, r := range s.resources {
+		resources = append(resources, map[string]any{
+			"uri":         r.URI,
+			"name":        r.Name,
+			"description": r.Description,
+			"mimeType":    r.MIMEType,
+		})
+	}
+
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  map[string]any{"resources": resources},
+	}, nil
+}
+
+// handleResourceRead reads a resource by URI. An unknown URI maps to the
+// MCP-specific resource-not-found code (-32002).
+func (s *Server) handleResourceRead(ctx context.Context, id any, params map[string]any) (resp map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = makeError(id, CodeInternalError, fmt.Sprintf("resource read panic: %v", r))
+		}
+	}()
+
+	uri, _ := params["uri"].(string)
+	if uri == "" {
+		return makeError(id, CodeInvalidParams, "resource uri is required"), nil
+	}
+
+	s.mu.RLock()
+	r, ok := s.resources[uri]
+	s.mu.RUnlock()
+	if !ok {
+		return makeError(id, CodeResourceNotFound, fmt.Sprintf("resource not found: %s", uri)), nil
+	}
+
+	content, err := r.Read(ctx, uri)
+	if err != nil {
+		return makeError(id, CodeInternalError, err.Error()), nil
+	}
+	if content == nil {
+		return makeError(id, CodeResourceNotFound, fmt.Sprintf("resource not found: %s", uri)), nil
+	}
+
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      content.URI,
+					"mimeType": content.MIMEType,
+					"text":     content.Text,
+				},
+			},
+		},
+	}, nil
+}
+
+func (s *Server) handlePromptsList(id any) (map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	prompts := make([]map[string]any, 0, len(s.prompts))
+	for _, p := range s.prompts {
+		prompts = append(prompts, map[string]any{
+			"name":        p.Name,
+			"description": p.Description,
+			"arguments":   p.Arguments,
+		})
+	}
+
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  map[string]any{"prompts": prompts},
+	}, nil
+}
+
+// handlePromptGet looks up a prompt by name and renders it from its arguments.
+func (s *Server) handlePromptGet(ctx context.Context, id any, params map[string]any) (resp map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = makeError(id, CodeInternalError, fmt.Sprintf("prompt render panic: %v", r))
+		}
+	}()
+
+	name, _ := params["name"].(string)
+	if name == "" {
+		return makeError(id, CodeInvalidParams, "prompt name is required"), nil
+	}
+	args, _ := params["arguments"].(map[string]string)
+
+	s.mu.RLock()
+	p, ok := s.prompts[name]
+	s.mu.RUnlock()
+	if !ok {
+		return makeError(id, CodeInvalidParams, fmt.Sprintf("unknown prompt: %s", name)), nil
+	}
+
+	messages, err := p.Render(ctx, args)
+	if err != nil {
+		return makeError(id, CodeInternalError, err.Error()), nil
+	}
+	if messages == nil {
+		return makeError(id, CodeInternalError, "prompt rendered no messages"), nil
+	}
+
+	mapped := make([]map[string]any, 0, len(messages))
+	for _, m := range messages {
+		mapped = append(mapped, map[string]any{
+			"role": m.Role,
+			"content": map[string]any{
+				"type": m.Content.Type,
+				"text": m.Content.Text,
+			},
+		})
+	}
+
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  map[string]any{"messages": mapped},
 	}, nil
 }
 
@@ -285,8 +469,20 @@ func (s *Server) handleToolsList(id any) (map[string]any, error) {
 	}, nil
 }
 
-func (s *Server) handleToolCall(ctx context.Context, id any, params map[string]any) (map[string]any, error) {
+// handleToolCall dispatches a tools/call request to the tool's handler.
+// A panicking handler is recovered and surfaced as an internal error so a
+// single bad tool cannot take down the serving loop.
+func (s *Server) handleToolCall(ctx context.Context, id any, params map[string]any) (resp map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = makeError(id, CodeInternalError, fmt.Sprintf("tool panic: %v", r))
+		}
+	}()
+
 	name, _ := params["name"].(string)
+	if name == "" {
+		return makeError(id, CodeInvalidParams, "tool name is required"), nil
+	}
 	args, _ := params["arguments"].(map[string]any)
 
 	s.mu.RLock()
@@ -294,12 +490,12 @@ func (s *Server) handleToolCall(ctx context.Context, id any, params map[string]a
 	s.mu.RUnlock()
 
 	if !ok {
-		return makeError(id, -32602, fmt.Sprintf("unknown tool: %s", name)), nil
+		return makeError(id, CodeInvalidParams, fmt.Sprintf("unknown tool: %s", name)), nil
 	}
 
 	result, err := tool.Handler(ctx, args)
 	if err != nil {
-		return makeError(id, -32603, err.Error()), nil
+		return makeError(id, CodeInternalError, err.Error()), nil
 	}
 
 	content := []map[string]any{
