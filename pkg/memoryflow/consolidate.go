@@ -151,9 +151,9 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 				if _, err := s.db.UpdateMemory(types.MemoryUpdateRequest{
 					MemoryID: sub.ID,
 					Metadata: map[string]any{
-						"merged_into":   main.ID,
-						"consolidated":  true,
-						"merged_at":     now.Format(time.RFC3339),
+						"merged_into":  main.ID,
+						"consolidated": true,
+						"merged_at":    now.Format(time.RFC3339),
 					},
 				}); err != nil {
 					return nil, err
@@ -211,17 +211,28 @@ func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[str
 }
 
 // existingMergedFrom returns the merged_from list recorded in a memory's
-// metadata, or nil.
+// metadata, or nil. The list may be held as []string (in-memory path) or as
+// []any (after a JSON round-trip through the store, where each element is a
+// string) — both shapes are accepted.
 func existingMergedFrom(meta map[string]any) []string {
 	v, ok := meta["merged_from"]
 	if !ok {
 		return nil
 	}
-	list, ok := v.([]string)
-	if !ok {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, e := range list {
+			if id, ok := e.(string); ok {
+				out = append(out, id)
+			}
+		}
+		return out
+	default:
 		return nil
 	}
-	return list
 }
 
 // appendMergedFrom returns base with additions appended, order-preserving and
