@@ -285,8 +285,8 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 			}
 		}
 
-		mergedContent := mergeContents(main, subs)
-		mergedMeta := mergeMetadata(main, subs)
+		mergedContent := mergeContentsWith(main, subs, opts)
+		mergedMeta := mergeMetadataWith(main, subs, opts)
 
 		// Record the back-link on the main memory: every sub-memory absorbed now
 		// (plus any from earlier consolidations) so provenance survives both soft
@@ -344,14 +344,27 @@ func clusterContains(cluster []*types.MemoryRecord, want *types.MemoryRecord) bo
 	return false
 }
 
-// mergeContents concatenates the main memory's content with each sub-memory's
-// content (deduplicated, order-preserving) into a single consolidated string.
-func mergeContents(main *types.MemoryRecord, subs []*types.MemoryRecord) string {
+// mergeContentsWith concatenates the main memory's content with each sub-memory's
+// content into a single consolidated string, honoring the opts separator and
+// dedup toggle, or delegating entirely to a custom ContentMerger when set.
+func mergeContentsWith(main *types.MemoryRecord, subs []*types.MemoryRecord, opts ConsolidateOptions) string {
+	if opts.ContentMerger != nil {
+		subContents := make([]string, 0, len(subs))
+		for _, sub := range subs {
+			subContents = append(subContents, sub.Content)
+		}
+		return opts.ContentMerger(main.Content, subContents)
+	}
+
+	dedup := opts.Deduplicate == nil || *opts.Deduplicate
 	seen := make(map[string]bool)
 	parts := make([]string, 0, 1+len(subs))
 	add := func(c string) {
 		c = strings.TrimSpace(c)
-		if c == "" || seen[c] {
+		if c == "" {
+			return
+		}
+		if dedup && seen[c] {
 			return
 		}
 		seen[c] = true
@@ -361,15 +374,25 @@ func mergeContents(main *types.MemoryRecord, subs []*types.MemoryRecord) string 
 	for _, sub := range subs {
 		add(sub.Content)
 	}
-	return strings.Join(parts, " | ")
+	return strings.Join(parts, opts.MergeSeparator)
 }
 
-// mergeMetadata unions the main memory's metadata with each sub-memory's
-// metadata; keys already present on the main memory win. The sub-memories'
-// merged_into links are deliberately excluded so a main memory never inherits a
-// link that claims it is a sub-memory of one of its own members (which would
-// create a cycle).
-func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[string]any {
+// mergeContents returns mergeContentsWith using default opts (existing behavior).
+func mergeContents(main *types.MemoryRecord, subs []*types.MemoryRecord) string {
+	return mergeContentsWith(main, subs, ConsolidateOptions{})
+}
+
+// mergeMetadataWith unions the main memory's metadata with each sub-memory's
+// metadata; keys already present on the main memory win, and the result is
+// tagged consolidated:true. The sub-memories' merged_into links are deliberately
+// excluded so a main memory never inherits a link that claims it is a sub-memory
+// of one of its own members (which would create a cycle). A custom
+// MetadataMerger overrides all of this.
+func mergeMetadataWith(main *types.MemoryRecord, subs []*types.MemoryRecord, opts ConsolidateOptions) map[string]any {
+	if opts.MetadataMerger != nil {
+		return opts.MetadataMerger([]*types.MemoryRecord{main}, subs)
+	}
+
 	out := make(map[string]any)
 	for k, v := range main.Metadata {
 		out[k] = v
@@ -386,6 +409,11 @@ func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[str
 	}
 	out["consolidated"] = true
 	return out
+}
+
+// mergeMetadata returns mergeMetadataWith using default opts (existing behavior).
+func mergeMetadata(main *types.MemoryRecord, subs []*types.MemoryRecord) map[string]any {
+	return mergeMetadataWith(main, subs, ConsolidateOptions{})
 }
 
 // existingMergedFrom returns the merged_from list recorded in a memory's

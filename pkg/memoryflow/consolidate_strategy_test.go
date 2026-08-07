@@ -159,3 +159,68 @@ func recordIDs(db *fakeDB) []string {
 	}
 	return ids
 }
+
+func TestMergeContents_CustomSeparator(t *testing.T) {
+	main := memRec("m", 0, time.Now(), time.Now(), "alpha")
+	subs := []*types.MemoryRecord{memRec("s1", 0, time.Now(), time.Now(), "beta")}
+	got := mergeContentsWith(main, subs, ConsolidateOptions{MergeSeparator: "; ", Deduplicate: boolPtr(true)})
+	if got != "alpha; beta" {
+		t.Errorf("mergeContentsWith separator = %q, want \"alpha; beta\"", got)
+	}
+}
+
+func TestMergeContents_DeduplicateFalseKeepsDupes(t *testing.T) {
+	main := memRec("m", 0, time.Now(), time.Now(), "same")
+	subs := []*types.MemoryRecord{memRec("s1", 0, time.Now(), time.Now(), "same")}
+	got := mergeContentsWith(main, subs, ConsolidateOptions{MergeSeparator: " | ", Deduplicate: boolPtr(false)})
+	if got != "same | same" {
+		t.Errorf("Deduplicate=false should keep dupe, got %q", got)
+	}
+	// With dedup on, the duplicate collapses.
+	got = mergeContentsWith(main, subs, ConsolidateOptions{MergeSeparator: " | ", Deduplicate: boolPtr(true)})
+	if got != "same" {
+		t.Errorf("Deduplicate=true should collapse dupe, got %q", got)
+	}
+}
+
+func TestMergeContents_CustomContentMerger(t *testing.T) {
+	main := memRec("m", 0, time.Now(), time.Now(), "A")
+	subs := []*types.MemoryRecord{memRec("s1", 0, time.Now(), time.Now(), "B")}
+	opts := ConsolidateOptions{
+		ContentMerger: func(main string, subContents []string) string {
+			return main + "->[" + subContents[0] + "]"
+		},
+	}
+	got := mergeContentsWith(main, subs, opts)
+	if got != "A->[B]" {
+		t.Errorf("ContentMerger result = %q, want \"A->[B]\"", got)
+	}
+}
+
+func TestMergeMetadata_CustomMetadataMerger(t *testing.T) {
+	main := memRec("m", 0, time.Now(), time.Now(), "A")
+	main.Metadata = map[string]any{"k": "main", "only": "m"}
+	sub := memRec("s", 0, time.Now(), time.Now(), "B")
+	sub.Metadata = map[string]any{"k": "sub", "only": "s"}
+	opts := ConsolidateOptions{
+		// Sub wins on conflict.
+		MetadataMerger: func(main, subs []*types.MemoryRecord) map[string]any {
+			out := make(map[string]any)
+			for _, m := range append([]*types.MemoryRecord{main[0]}, subs...) {
+				for k, v := range m.Metadata {
+					out[k] = v
+				}
+			}
+			return out
+		},
+	}
+	got := mergeMetadataWith(main, []*types.MemoryRecord{sub}, opts)
+	if got["k"] != "sub" {
+		t.Errorf("MetadataMerger should let sub win, got %v", got["k"])
+	}
+	if got["only"] != "s" {
+		t.Errorf("MetadataMerger should merge sub-only key, got %v", got["only"])
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
