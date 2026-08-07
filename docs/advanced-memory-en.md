@@ -91,6 +91,46 @@ _ = store.TouchMemories([]string{"episode:abc:0", "episode:abc:1"})
 
 Archive old, low-strength memories (flag `Archived`; without `IncludeArchived` they no longer appear in normal retrieval). Idempotent — safe to run on a schedule.
 
+**Facade shortcut (recommended)** — no need to assemble a bucketID yourself; `DB` exposes per-user-bucket archival directly:
+
+```go
+archived, err := db.ArchiveWeakMemoriesUser("user-1", "diary", store.ArchiveOptions{
+    StrengthThreshold: 0.5,                 // strength < 0.5 counts as weak
+    MaxIdle:           30 * 24 * time.Hour, // and idle for at least 30 days
+})
+// internally equivalent to store.ArchiveWeakMemories("memory:user:user-1:diary", opts)
+```
+
+**memoryflow auto-scheduling (recommended for routine upkeep)** — inject config via `WithArchive` and the `Service` runs a background timer that archives the listed buckets automatically:
+
+```go
+svc := memoryflow.New(db, nil, nil,
+    memoryflow.WithArchive(memoryflow.AutoArchive{
+        Enabled:  true,
+        Interval: 30 * time.Minute,          // tick interval (default 30 min)
+        Buckets: []memoryflow.ArchiveTarget{
+            {UserID: "user-1", Namespace: "diary"},  // explicitly list buckets to maintain
+        },
+        StrengthThreshold: 0.5,              // 0 = default
+        MaxIdle:           30 * 24 * time.Hour,
+    }),
+    memoryflow.OnAutoArchive(func(count int, meta memoryflow.AutoArchiveMeta) {
+        // each successful auto-archive: count = archived, meta = UserID/Namespace
+    }),
+    memoryflow.OnAutoArchiveError(func(err error, meta memoryflow.AutoArchiveMeta) {
+        // auto-archive failure (swallowed, never fails the caller): err + bucket
+    }),
+)
+defer svc.Close() // stop the background timer
+```
+
+> Semantics:
+> - `WithArchive` only archives the buckets explicitly listed in `Buckets`; empty `Buckets` means no timer even with `Enabled=true` (the Service cannot enumerate "all buckets").
+> - `Enabled=false` (zero value) starts no timer — manual only; manual `svc.ArchiveWeakMemories(ctx, userID, namespace, opts)` always works.
+> - Failures are never returned to the caller — only surfaced via `OnAutoArchiveError`; with no callback they are silently ignored.
+
+**Low-level primitive** (store layer, when you don't need the facade/service):
+
 ```go
 archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.ArchiveOptions{
     StrengthThreshold: 0.5,                       // strength < 0.5 counts as weak

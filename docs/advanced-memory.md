@@ -92,6 +92,46 @@ _ = store.TouchMemories([]string{"episode:abc:0", "episode:abc:1"})
 
 对老化且强度低的记忆做**归档**（标记 `Archived`，不开 `IncludeArchived` 时普通检索不再返回）。幂等，可定时跑。
 
+**门面快捷方式（推荐）** —— 不用自行拼 bucketID，`DB` 直接暴露按用户桶归档：
+
+```go
+archived, err := db.ArchiveWeakMemoriesUser("user-1", "diary", store.ArchiveOptions{
+    StrengthThreshold: 0.5,                 // 强度 < 0.5 视为弱
+    MaxIdle:           30 * 24 * time.Hour, // 且至少 30 天未被访问
+})
+// 内部等价于 store.ArchiveWeakMemories("memory:user:user-1:diary", opts)
+```
+
+**memoryflow 自动调度（推荐用于定期养护）** —— 通过 `WithArchive` 注入配置，`Service` 在后台起一个定时器，对显式列出的桶自动归档，无需手动调用：
+
+```go
+svc := memoryflow.New(db, nil, nil,
+    memoryflow.WithArchive(memoryflow.AutoArchive{
+        Enabled:  true,
+        Interval: 30 * time.Minute,          // 定时 tick 间隔（默认 30 分钟）
+        Buckets: []memoryflow.ArchiveTarget{
+            {UserID: "user-1", Namespace: "diary"},  // 显式列出要养护的桶
+        },
+        StrengthThreshold: 0.5,              // 0 = 默认
+        MaxIdle:           30 * 24 * time.Hour,
+    }),
+    memoryflow.OnAutoArchive(func(count int, meta memoryflow.AutoArchiveMeta) {
+        // 每次自动归档成功：count = 归档条数，meta 含 UserID/Namespace
+    }),
+    memoryflow.OnAutoArchiveError(func(err error, meta memoryflow.AutoArchiveMeta) {
+        // 自动归档失败（被吞掉，不崩主路径）：err + 桶上下文
+    }),
+)
+defer svc.Close() // 停掉后台定时器
+```
+
+> 语义：
+> - `WithArchive` 只对 `Buckets` 显式列出的桶自动归档；`Buckets` 为空即使 `Enabled=true` 也不定时（Service 无法枚举"所有桶"）。
+> - `Enabled=false`（零值）不启动定时器，仅手动；手动 `svc.ArchiveWeakMemories(ctx, userID, namespace, opts)` 始终可用。
+> - 失败不抛给调用方，仅通过 `OnAutoArchiveError` 回调可见；未注册回调则静默忽略。
+
+**底层原语**（store 层，无需门面/服务时直接用）：
+
 ```go
 archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.ArchiveOptions{
     StrengthThreshold: 0.5,                       // 强度 < 0.5 视为弱
