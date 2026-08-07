@@ -11,6 +11,8 @@ import (
 )
 
 // ConsolidateOptions controls memory consolidation (merging similar memories).
+// All fields are optional: zero values select the built-in default behavior, so
+// a zero ConsolidateOptions reproduces the original fixed-strategy behavior.
 type ConsolidateOptions struct {
 	// SimilarityThreshold: two memories join a cluster when their cosine
 	// similarity is >= this. Default 0.8.
@@ -22,6 +24,60 @@ type ConsolidateOptions struct {
 	// main memory absorbs their content. When false (default), sub-memories are
 	// kept but linked to the main one via metadata.
 	ReplaceOriginals bool
+
+	// MainBy selects which cluster member becomes the main memory. Accepted
+	// values: "" or "strength" (highest Strength, default), "importance",
+	// "recency" (latest UpdatedAt), "oldest", "newest", or "custom" (use
+	// MainSelector). Unknown values fall back to "strength".
+	MainBy string
+	// MainSelector, when MainBy == "custom", picks the main memory from a
+	// cluster. If nil, falls back to the default strength picker. The returned
+	// record must be a member of cluster; if not, the first member is used.
+	MainSelector func(cluster []*types.MemoryRecord, now time.Time) *types.MemoryRecord
+
+	// MergeSeparator joins concatenated content parts. Default " | ".
+	MergeSeparator string
+	// Deduplicate, when true (default), drops duplicate content parts during
+	// merge. A nil value means true.
+	Deduplicate *bool
+	// ContentMerger, when set, fully overrides content merging:
+	// (main content, sub contents) -> merged string. Defaults to the built-in
+	// join (separator + optional dedup).
+	ContentMerger func(main string, subContents []string) string
+	// MetadataMerger, when set, fully overrides metadata merging. Defaults to
+	// the built-in main-wins merge that tags consolidated:true and excludes
+	// merged_into links.
+	MetadataMerger func(main, subs []*types.MemoryRecord) map[string]any
+
+	// Trigger enables automatic consolidation on service events. Zero value
+	// (Trigger.Enabled == false) disables it.
+	Trigger AutoTrigger
+
+	// MaxClusterSize caps the number of members in a single cluster. 0 means
+	// unlimited. Guards against one seed absorbing the whole bucket.
+	MaxClusterSize int
+	// Clusterer, when set, fully replaces the built-in greedy clustering. It
+	// returns clusters of record references; each record should appear in at
+	// most one cluster (extra occurrences are ignored). Defaults to
+	// GreedySeedClusterer.
+	Clusterer func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord
+}
+
+// AutoTrigger configures automatic memory consolidation on service events. A
+// zero-value AutoTrigger (Enabled == false) leaves consolidation manual-only.
+type AutoTrigger struct {
+	// Enabled toggles automatic consolidation. All other fields are ignored
+	// when false.
+	Enabled bool
+	// On lists the events that fire consolidation:
+	//   "ingest" — after IngestTranscript (episodic memories)
+	//   "close"  — after CloseSession
+	//   "diary"  — after AddDiaryEntry
+	// Empty means all events listed above.
+	On []string
+	// AfterWrites auto-fires consolidation once this many memories have been
+	// written since the last run. 0 means no write-count trigger.
+	AfterWrites int
 }
 
 // ConsolidateResult reports what a consolidation run did.
@@ -35,13 +91,22 @@ type ConsolidateResult struct {
 	Removed int
 }
 
-// consolidateDefaults fills zero ConsolidateOptions with defaults.
+// consolidateDefaults fills zero ConsolidateOptions with defaults. New strategy
+// fields that are zero are left as-is at this stage (they are resolved per-use
+// in ConsolidateMemories); only fields with a concrete default value are filled.
 func consolidateDefaults(opts ConsolidateOptions) ConsolidateOptions {
 	if opts.SimilarityThreshold <= 0 {
 		opts.SimilarityThreshold = 0.8
 	}
 	if opts.MinClusterSize <= 0 {
 		opts.MinClusterSize = 2
+	}
+	if opts.MergeSeparator == "" {
+		opts.MergeSeparator = " | "
+	}
+	if opts.Deduplicate == nil {
+		d := true
+		opts.Deduplicate = &d
 	}
 	return opts
 }
