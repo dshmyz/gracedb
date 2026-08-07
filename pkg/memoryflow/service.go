@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dshmyz/gracedb/pkg/store"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -23,6 +24,15 @@ type DBInterface interface {
 	GetKnowledge(collectionName, knowledgeID string) (*types.KnowledgeRecord, error)
 	SearchKnowledge(collectionName, query string, topK int) (*types.KnowledgeSearchResponse, error)
 	DeleteKnowledge(collectionName, knowledgeID string) error
+}
+
+// MemoryArchiver, implemented by the gracedb DB facade, bridges the service to
+// the store-level archive primitive so weak, idle memories can be reclaimed
+// (soft-deleted via the Archived flag). The service uses a type assertion so a
+// db that lacks this capability degrades gracefully (manual archive returns
+// ErrArchiverUnavailable and background auto-archive is skipped).
+type MemoryArchiver interface {
+	ArchiveWeakMemoriesUser(userID, namespace string, opts store.ArchiveOptions) (int, error)
 }
 
 // Service orchestrates memory workflow operations.
@@ -50,6 +60,18 @@ type Service struct {
 	// Guarded by autoMu; invoked synchronously outside the lock.
 	onAutoConsolidate      func(*AutoConsolidateResult)
 	onAutoConsolidateError func(error, AutoConsolidateMeta)
+
+	// Auto-archiver lifecycle. archive is written once at construction (via
+	// WithArchive) and read by the background timer; archiveCancel stops the
+	// timer goroutine; closeOnce guards Close().
+	archive      AutoArchive
+	archiveCancel context.CancelFunc
+	closeOnce    sync.Once
+
+	// Optional observers for automatic archiving (nil = not registered). Invoked
+	// synchronously from the background archive tick.
+	onAutoArchive      func(int, AutoArchiveMeta)
+	onAutoArchiveError func(error, AutoArchiveMeta)
 }
 
 // autoConsolidateThrottle is the minimum gap between automatic consolidations
