@@ -84,6 +84,16 @@ func WithIndexTypes(idxTypes []string) Option {
 	}
 }
 
+// WithKVBackend replaces the default badger storage engine with an arbitrary
+// KVBackend implementation (e.g. store.NewMemKV for a pure in-memory store).
+// The graph, rdf, vector and memory layers run unchanged on any backend, so this
+// makes the storage engine fully pluggable.
+func WithKVBackend(kv types.KVBackend) Option {
+	return func(c *types.Config) {
+		c.KVBackend = kv
+	}
+}
+
 // Open opens or creates a gracedb database.
 func Open(path string, opts ...Option) (*DB, error) {
 	cfg := types.DefaultConfig()

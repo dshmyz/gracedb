@@ -26,13 +26,13 @@ type ScoredEmbedding struct {
 
 // SearchOptions controls how similarity and full-text searches behave.
 type SearchOptions struct {
-	TopK             int
-	Threshold        float32
-	Filter           map[string]string
-	Collection       string
-	UseVectorSearch  bool
-	UseTextSearch    bool
-	Metadata         []string
+	TopK            int
+	Threshold       float32
+	Filter          map[string]string
+	Collection      string
+	UseVectorSearch bool
+	UseTextSearch   bool
+	Metadata        []string
 	// MetadataFilter requires exact key=value matches on embedding metadata.
 	MetadataFilter map[string]string
 	// ACL filters results to embeddings where at least one ACL entry matches.
@@ -53,11 +53,11 @@ type SearchOptions struct {
 
 // Collection represents a namespace for embeddings.
 type Collection struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	CreatedAt      time.Time         `json:"created_at"`
-	DocumentCount  int               `json:"document_count"`
-	EmbeddingCount int               `json:"embedding_count"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	CreatedAt      time.Time `json:"created_at"`
+	DocumentCount  int       `json:"document_count"`
+	EmbeddingCount int       `json:"embedding_count"`
 }
 
 // Document is a generic document store entry.
@@ -109,6 +109,10 @@ type Config struct {
 	// StrengthConfig tunes the memory strength (forgetting) curve. Nil uses the
 	// defaults; per-memory DecayHalfLife still overrides at the record level.
 	StrengthConfig *StrengthConfig
+	// KVBackend, when non-nil, replaces the default badger storage engine. The
+	// graph, rdf, vector and memory layers run unchanged on any KVBackend
+	// implementation (e.g. a pure in-memory engine). Empty keeps the default.
+	KVBackend KVBackend
 }
 
 // HNSWConfig holds HNSW index parameters.
@@ -130,9 +134,9 @@ func DefaultConfig() *Config {
 			EfConstruction: 64,
 			EfSearch:       50,
 		},
-		AutoSave:             true,
-		TTLInterval:          5 * time.Minute,
-		SlowQueryThreshold:   time.Second,
+		AutoSave:           true,
+		TTLInterval:        5 * time.Minute,
+		SlowQueryThreshold: time.Second,
 	}
 }
 

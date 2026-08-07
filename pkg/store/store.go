@@ -41,9 +41,10 @@ type BadgerStore struct {
 	cleanupDone   chan struct{}
 }
 
-// New creates and opens a BadgerStore backed by badger at cfg.Path.
+// New creates and opens a BadgerStore. If cfg.KVBackend is set it is used as
+// the storage backend; otherwise a default badger backend is opened.
 func New(cfg *types.Config) (*BadgerStore, error) {
-	return NewWithKV(cfg, nil)
+	return NewWithKV(cfg, cfg.KVBackend)
 }
 
 // NewWithKV creates a BadgerStore over a caller-provided KVBackend. When kv is
