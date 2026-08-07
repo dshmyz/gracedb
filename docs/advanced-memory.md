@@ -126,9 +126,22 @@ defer svc.Close() // 停掉后台定时器
 ```
 
 > 语义：
-> - `WithArchive` 只对 `Buckets` 显式列出的桶自动归档；`Buckets` 为空即使 `Enabled=true` 也不定时（Service 无法枚举"所有桶"）。
+> - `WithArchive` 只对 `Buckets` 显式列出的桶自动归档；`Buckets` 为空即使 `Enabled=true` 也不定时——若想对"实际存在的所有桶"统一养护，先用 `svc.EnumMemoryBuckets()` 枚举（见下）。
 > - `Enabled=false`（零值）不启动定时器，仅手动；手动 `svc.ArchiveWeakMemories(ctx, userID, namespace, opts)` 始终可用。
 > - 失败不抛给调用方，仅通过 `OnAutoArchiveError` 回调可见；未注册回调则静默忽略。
+
+> **谁执行 / 何时执行**：这个后台定时器由 **库** 在 `memoryflow.New(..., WithArchive(cfg))` 这一行同步创建（`WithArchive` 触发了内部 `startAutoArchive`），并由库自己的 goroutine 驱动 `time.Ticker`（默认 `Interval` 30 分钟），到点遍历 `Buckets` 逐个归档——**调用方无需自建任何 goroutine/ticker**。它只在 `Enabled` + `Buckets` 非空 + `db` 实现了 `MemoryArchiver` 三者同时满足时才启动；否则退化为纯手动。`svc.Close()` 会取消它的 ctx 停止 ticker。
+
+> **枚举所有记忆桶**：存储层用 `mem:idx:` 反查索引维护"memoryID → bucketID"，据此可枚举当前实际持有记忆的桶（跨 scope/user/namespace 去重）。门面、store、memoryflow 三层均暴露，顺序不定：
+>
+> ```go
+> buckets, err := svc.EnumMemoryBuckets() // memoryflow：未实现时返回 ErrEnumeratorUnavailable
+> for _, b := range buckets {
+>     // b 形如 "memory:user:user-1:diary"，可直接交给 store 层归档/检索
+> }
+> ```
+>
+> 与"显式列桶"互补：`EnumMemoryBuckets` 回答"现在有哪些桶"，`Buckets` 回答"我要养护哪些"——典型做法是先枚举、再筛选要养护的桶写入 `Buckets`（或循环手动归档）。
 
 **底层原语**（store 层，无需门面/服务时直接用）：
 

@@ -125,9 +125,22 @@ defer svc.Close() // stop the background timer
 ```
 
 > Semantics:
-> - `WithArchive` only archives the buckets explicitly listed in `Buckets`; empty `Buckets` means no timer even with `Enabled=true` (the Service cannot enumerate "all buckets").
+> - `WithArchive` only archives the buckets explicitly listed in `Buckets`; empty `Buckets` means no timer even with `Enabled=true` — to maintain "all buckets that actually exist", enumerate them first with `svc.EnumMemoryBuckets()` (below).
 > - `Enabled=false` (zero value) starts no timer — manual only; manual `svc.ArchiveWeakMemories(ctx, userID, namespace, opts)` always works.
 > - Failures are never returned to the caller — only surfaced via `OnAutoArchiveError`; with no callback they are silently ignored.
+
+> **Who runs it / when**: this background timer is created synchronously by the library at `memoryflow.New(..., WithArchive(cfg))` (WithArchive triggers the internal `startAutoArchive`), and driven by a library-owned goroutine on a `time.Ticker` (default `Interval` 30 min), archiving each bucket in `Buckets` per tick — **the caller needs no goroutine/ticker of its own**. It only starts when `Enabled` + non-empty `Buckets` + a db implementing `MemoryArchiver` are all satisfied; otherwise it degrades to manual-only. `svc.Close()` cancels its ctx and stops the ticker.
+
+> **Enumerating all memory buckets**: the store maintains a `mem:idx:` reverse index of "memoryID → bucketID"; from it every bucket that currently holds memories can be enumerated (deduplicated across scopes/users/namespaces). Exposed on all three layers — facade, store, and memoryflow — in unspecified order:
+>
+> ```go
+> buckets, err := svc.EnumMemoryBuckets() // memoryflow: ErrEnumeratorUnavailable when not implemented
+> for _, b := range buckets {
+>     // b looks like "memory:user:user-1:diary" — hand it straight to the store layer to archive/query
+> }
+> ```
+>
+> Complementary to the explicit bucket list: `EnumMemoryBuckets` answers "which buckets exist", `Buckets` answers "which I want to maintain" — a typical flow is to enumerate, pick the buckets to maintain into `Buckets` (or loop archiving manually).
 
 **Low-level primitive** (store layer, when you don't need the facade/service):
 
