@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/dshmyz/gracedb/pkg/store"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -58,4 +59,17 @@ func (db *DB) SearchMemory(req types.MemorySearchRequest) (*types.MemorySearchRe
 // A nil cfg restores the default curve. Safe to call concurrently with reads.
 func (db *DB) SetMemoryStrengthConfig(sc *types.StrengthConfig) {
 	db.store_.SetMemoryStrengthConfig(sc)
+}
+
+// ArchiveWeakMemoriesUser archives weak, long-idle memories in a user
+// scope:namespace bucket. It marks candidates Archived (soft delete) so they no
+// longer surface in normal retrieval unless IncludeArchived is set. Returns the
+// number of memories whose archival state changed. It is idempotent. Options:
+//   - StrengthThreshold: memories with Strength strictly below this are weak.
+//     Zero uses the store-side default (0.4).
+//   - MaxIdle: memories idle longer than this qualify. Zero means any positive
+//     idle qualifies.
+func (db *DB) ArchiveWeakMemoriesUser(userID, namespace string, opts store.ArchiveOptions) (int, error) {
+	bucketID := "memory:user:" + userID + ":" + namespace
+	return db.store_.ArchiveWeakMemories(bucketID, opts)
 }
