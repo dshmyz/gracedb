@@ -24,7 +24,7 @@ func (db *DB) KnowledgeMemory(reflector knowledge.KnowledgeMemoryReflector) *kno
 
 // AutoRetainConfig controls automatic retain behaviour triggered by AddMessage.
 type AutoRetainConfig struct {
-	Enabled bool
+	Enabled      bool
 	WindowSize   int
 	TriggerEvery int
 	RoleFilter   []string

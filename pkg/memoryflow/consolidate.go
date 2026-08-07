@@ -84,9 +84,10 @@ type AutoTrigger struct {
 // consolidation run.
 //
 // TriggerBy summarises why the run fired:
-//   "event"             — a named AutoTrigger.On event fired
-//   "after_writes"      — the write-count threshold fired
-//   "event,after_writes" — both fired together
+//
+//	"event"             — a named AutoTrigger.On event fired
+//	"after_writes"      — the write-count threshold fired
+//	"event,after_writes" — both fired together
 type AutoConsolidateMeta struct {
 	Event     string // the write event: "ingest" / "close" / "diary"
 	TriggerBy string

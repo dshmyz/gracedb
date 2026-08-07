@@ -4,8 +4,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/dshmyz/gracedb/pkg/types"
+	"github.com/google/uuid"
 )
 
 // ChunkBySize splits content into chunks of approximately chunkSize characters

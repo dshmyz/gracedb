@@ -4,9 +4,9 @@ import "context"
 
 // HybridRouter combines semantic and lexical routing.
 type HybridRouter struct {
-	semantic   *Router
-	lexical    *LexicalRouter
-	lambda     float64 // weight for semantic (0-1), 1-lambda for lexical
+	semantic *Router
+	lexical  *LexicalRouter
+	lambda   float64 // weight for semantic (0-1), 1-lambda for lexical
 }
 
 // NewHybridRouter creates a hybrid router.

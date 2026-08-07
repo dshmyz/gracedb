@@ -6,9 +6,9 @@ import (
 
 // Ontology provides a user-friendly API over RDF/RDFS/SHACL.
 type Ontology struct {
-	store     *rdf.Store
+	store      *rdf.Store
 	inferencer *rdf.RDFSInferencer
-	validator *rdf.SHACLValidator
+	validator  *rdf.SHACLValidator
 }
 
 // Ontology returns the ontology manager for RDF/RDFS/SHACL operations.

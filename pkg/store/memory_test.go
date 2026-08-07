@@ -59,9 +59,9 @@ func TestSearchMemory_EmptyQueryExcludesExpired(t *testing.T) {
 	}
 	// TTL = 1 second, will expire shortly after being written.
 	if _, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u1",
-		Namespace: "diary",
-		Content:   "expiring memory",
+		UserID:     "u1",
+		Namespace:  "diary",
+		Content:    "expiring memory",
 		TTLSeconds: 1,
 	}); err != nil {
 		t.Fatal(err)
@@ -139,9 +139,9 @@ func TestArchiveWeakMemories_MarksWeakOnly(t *testing.T) {
 	bucketID := "memory:user:u1:diary"
 	// A strong, frequently-reviewed memory (created long ago but touched now).
 	strong, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u1",
-		Namespace: "diary",
-		Content:   "important pinned reference",
+		UserID:     "u1",
+		Namespace:  "diary",
+		Content:    "important pinned reference",
 		Importance: 0.9,
 	})
 	if err != nil {
@@ -149,9 +149,9 @@ func TestArchiveWeakMemories_MarksWeakOnly(t *testing.T) {
 	}
 	// A weak idle memory.
 	if _, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u1",
-		Namespace: "diary",
-		Content:   "forgotten note",
+		UserID:     "u1",
+		Namespace:  "diary",
+		Content:    "forgotten note",
 		Importance: 0.1,
 	}); err != nil {
 		t.Fatal(err)
@@ -216,9 +216,9 @@ func TestSearchMemory_ExcludesArchivedByDefault(t *testing.T) {
 
 	bucketID := "memory:user:u2:notes"
 	saved, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u2",
-		Namespace: "notes",
-		Content:   "archivable memory",
+		UserID:     "u2",
+		Namespace:  "notes",
+		Content:    "archivable memory",
 		Importance: 0.1,
 	})
 	if err != nil {
@@ -273,18 +273,18 @@ func TestSearchMemory_EmptyQueryRanksStrongerFirst(t *testing.T) {
 
 	bucketID := "memory:user:u3:diary"
 	stale, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u3",
-		Namespace: "diary",
-		Content:   "stale memory",
+		UserID:     "u3",
+		Namespace:  "diary",
+		Content:    "stale memory",
 		Importance: 0.5,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	fresh, err := s.SaveMemory(types.MemorySaveRequest{
-		UserID:    "u3",
-		Namespace: "diary",
-		Content:   "fresh memory",
+		UserID:     "u3",
+		Namespace:  "diary",
+		Content:    "fresh memory",
 		Importance: 0.5,
 	})
 	if err != nil {

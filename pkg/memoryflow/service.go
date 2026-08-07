@@ -64,9 +64,9 @@ type Service struct {
 	// Auto-archiver lifecycle. archive is written once at construction (via
 	// WithArchive) and read by the background timer; archiveCancel stops the
 	// timer goroutine; closeOnce guards Close().
-	archive      AutoArchive
+	archive       AutoArchive
 	archiveCancel context.CancelFunc
-	closeOnce    sync.Once
+	closeOnce     sync.Once
 
 	// Optional observers for automatic archiving (nil = not registered). Invoked
 	// synchronously from the background archive tick.
@@ -423,7 +423,6 @@ func (s *Service) WakeUpLayers(ctx context.Context, req WakeUpLayersRequest) (*W
 		Recall: *recallResp,
 	}, nil
 }
-
 
 // CloseSession ingests transcript and optionally promotes knowledge.
 func (s *Service) CloseSession(ctx context.Context, req CloseSessionRequest) (*CloseSessionResponse, error) {

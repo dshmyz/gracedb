@@ -58,12 +58,12 @@ type SessionState struct {
 
 // PromotionCandidate is proposed durable knowledge.
 type PromotionCandidate struct {
-	KnowledgeID string              `json:"knowledge_id"`
-	Kind        PromotionKind       `json:"kind"`
-	Title       string              `json:"title"`
-	Content     string              `json:"content"`
-	Collection  string              `json:"collection"`
-	Metadata    map[string]string   `json:"metadata"`
+	KnowledgeID string            `json:"knowledge_id"`
+	Kind        PromotionKind     `json:"kind"`
+	Title       string            `json:"title"`
+	Content     string            `json:"content"`
+	Collection  string            `json:"collection"`
+	Metadata    map[string]string `json:"metadata"`
 }
 
 // QueryPlanner produces retrieval plans.
@@ -98,9 +98,9 @@ type IngestTranscriptResponse struct {
 
 // Episode is one stored exchange record.
 type Episode struct {
-	Memory  types.MemoryRecord `json:"memory"`
-	Index   int                `json:"exchange_index"`
-	Turns   []TranscriptTurn   `json:"turns"`
+	Memory types.MemoryRecord `json:"memory"`
+	Index  int                `json:"exchange_index"`
+	Turns  []TranscriptTurn   `json:"turns"`
 }
 
 // RecallRequest returns fused memory/knowledge pack.
@@ -124,11 +124,11 @@ type RecallRequest struct {
 
 // RecallResponse contains fused results.
 type RecallResponse struct {
-	Plan     RetrievalPlan                    `json:"plan"`
-	Decision RetrievalDecision                `json:"decision"`
-	Memories []types.MemorySearchHit          `json:"memories"`
-	Knowledge []types.KnowledgeSearchHit      `json:"knowledge"`
-	Context  string                           `json:"context"`
+	Plan      RetrievalPlan              `json:"plan"`
+	Decision  RetrievalDecision          `json:"decision"`
+	Memories  []types.MemorySearchHit    `json:"memories"`
+	Knowledge []types.KnowledgeSearchHit `json:"knowledge"`
+	Context   string                     `json:"context"`
 }
 
 // WakeUpLayer is one wake-up context tier.
@@ -150,8 +150,8 @@ type WakeUpLayersRequest struct {
 
 // WakeUpLayersResponse returns all tiers.
 type WakeUpLayersResponse struct {
-	Layers []WakeUpLayer   `json:"layers"`
-	Recall RecallResponse  `json:"recall"`
+	Layers []WakeUpLayer  `json:"layers"`
+	Recall RecallResponse `json:"recall"`
 }
 
 // CloseSessionRequest promotes knowledge at session end.
@@ -202,11 +202,11 @@ type RetrievalPlan struct {
 
 // RetrievalFilters captures structured constraints.
 type RetrievalFilters struct {
-	Collection  string
-	UserID      string
-	SessionID   string
-	Scope       string
-	Namespace   string
+	Collection string
+	UserID     string
+	SessionID  string
+	Scope      string
+	Namespace  string
 }
 
 // RetrievalDecision explains how retrieval was resolved.

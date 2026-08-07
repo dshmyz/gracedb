@@ -58,7 +58,7 @@ Return valid JSON in this exact format:
 	}
 
 	var llmResult struct {
-		Entities  []struct{ Name, Type string } `json:"entities"`
+		Entities  []struct{ Name, Type string }     `json:"entities"`
 		Relations []struct{ From, To, Type string } `json:"relations"`
 	}
 	if err := json.Unmarshal(data, &llmResult); err != nil {

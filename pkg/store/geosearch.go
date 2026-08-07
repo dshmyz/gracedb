@@ -12,9 +12,9 @@ import (
 
 // GeoQuery specifies a geospatial search area.
 type GeoQuery struct {
-	Lat      float64 // center latitude
-	Lon      float64 // center longitude
-	RadiusM  float64 // radius in meters
+	Lat     float64 // center latitude
+	Lon     float64 // center longitude
+	RadiusM float64 // radius in meters
 }
 
 // SearchGeo performs geospatial filtering on embeddings with lat/lon metadata.

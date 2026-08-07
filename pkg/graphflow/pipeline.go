@@ -45,36 +45,36 @@ type BuildOptions struct {
 
 // AnalyzeRequest controls graph analysis.
 type AnalyzeRequest struct {
-	TopN       int
-	MinDegree  int
+	TopN            int
+	MinDegree       int
 	IncludeIsolated bool
 }
 
 // GraphReport is the analysis output.
 type GraphReport struct {
-	TotalNodes    int              `json:"total_nodes"`
-	TotalEdges    int              `json:"total_edges"`
-	TopNodes      []NodeStats      `json:"top_nodes"`
-	TypeCounts    map[string]int   `json:"type_counts"`
-	EdgeTypeCounts map[string]int  `json:"edge_type_counts"`
-	IsolatedNodes []string         `json:"isolated_nodes"`
-	Density       float64          `json:"density"`
+	TotalNodes     int            `json:"total_nodes"`
+	TotalEdges     int            `json:"total_edges"`
+	TopNodes       []NodeStats    `json:"top_nodes"`
+	TypeCounts     map[string]int `json:"type_counts"`
+	EdgeTypeCounts map[string]int `json:"edge_type_counts"`
+	IsolatedNodes  []string       `json:"isolated_nodes"`
+	Density        float64        `json:"density"`
 }
 
 // NodeStats holds per-node statistics.
 type NodeStats struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Degree      int    `json:"degree"`
-	InDegree    int    `json:"in_degree"`
-	OutDegree   int    `json:"out_degree"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Degree    int    `json:"degree"`
+	InDegree  int    `json:"in_degree"`
+	OutDegree int    `json:"out_degree"`
 }
 
 // ExportRequest controls export behavior.
 type ExportRequest struct {
-	OutputDir   string
-	Analysis    *GraphReport
-	Format      string // "json", "markdown", "html"
+	OutputDir string
+	Analysis  *GraphReport
+	Format    string // "json", "markdown", "html"
 }
 
 // ExportResult holds export output.

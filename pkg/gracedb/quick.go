@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/google/uuid"
 	"github.com/dshmyz/gracedb/pkg/types"
+	"github.com/google/uuid"
 )
 
 // Quick provides a simplified interface for common operations.

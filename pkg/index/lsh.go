@@ -13,12 +13,12 @@ import (
 // LSHIndex is a Locality-Sensitive Hashing index using random hyperplanes.
 // Vectors with similar cosine angles are likely to hash to the same bucket.
 type LSHIndex struct {
-	numHashes int
-	tables    int       // number of hash tables
-	hyperplanes [][][]float32 // [tables][numHashes][dim]
-	buckets   map[string]map[uint32][]string // table -> bucket -> vector IDs
-	vectors   map[string][]float32
-	rng       *rand.Rand
+	numHashes   int
+	tables      int                            // number of hash tables
+	hyperplanes [][][]float32                  // [tables][numHashes][dim]
+	buckets     map[string]map[uint32][]string // table -> bucket -> vector IDs
+	vectors     map[string][]float32
+	rng         *rand.Rand
 }
 
 // NewLSHIndex creates a new LSH index.

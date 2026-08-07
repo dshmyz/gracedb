@@ -86,4 +86,3 @@ func TestSetMemoryStrengthConfig_Concurrent(t *testing.T) {
 	}
 	<-done
 }
-

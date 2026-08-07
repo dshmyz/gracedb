@@ -184,14 +184,14 @@ func appendContextSection(pack ContextPack, kind, title, text string, sourceIDs 
 // If no reflector is set, a deterministic (rule-based) reflection is produced.
 func (km *KnowledgeMemory) Reflect(ctx context.Context, req KnowledgeMemoryReflectRequest) (*KnowledgeMemoryReflection, error) {
 	recallResp, err := km.Recall(ctx, KnowledgeMemoryRecallRequest{
-		Query:           req.Query,
-		UserID:          req.UserID,
-		SessionID:       req.SessionID,
-		Scope:           req.Scope,
-		Namespace:       req.Namespace,
-		Collection:      req.Collection,
-		TopKMemories:    req.TopKMemories,
-		TopKKnowledge:   req.TopKKnowledge,
+		Query:         req.Query,
+		UserID:        req.UserID,
+		SessionID:     req.SessionID,
+		Scope:         req.Scope,
+		Namespace:     req.Namespace,
+		Collection:    req.Collection,
+		TopKMemories:  req.TopKMemories,
+		TopKKnowledge: req.TopKKnowledge,
 	})
 	if err != nil {
 		return nil, err

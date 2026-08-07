@@ -14,12 +14,12 @@ import (
 // Vectors are partitioned into clusters, and search is performed
 // only in the nearest nprobe clusters.
 type IVFIndex struct {
-	nclusters  int
-	nprobe     int
-	centroids  [][]float32         // cluster centroids
-	clusters   map[int][]string    // cluster_id -> vector IDs
-	vectors    map[string][]float32
-	rng        *rand.Rand
+	nclusters int
+	nprobe    int
+	centroids [][]float32      // cluster centroids
+	clusters  map[int][]string // cluster_id -> vector IDs
+	vectors   map[string][]float32
+	rng       *rand.Rand
 }
 
 // NewIVFIndex creates a new IVF index.

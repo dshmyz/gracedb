@@ -34,18 +34,18 @@ type ContextPack struct {
 
 // KnowledgeMemoryReflectRequest controls a reflection step.
 type KnowledgeMemoryReflectRequest struct {
-	Query         string
-	UserID        string
-	SessionID     string
-	Scope         string
-	Namespace     string
-	Collection    string
-	TopKMemories  int
-	TopKKnowledge int
-	MaxFacts      int
-	MaxThemes     int
+	Query           string
+	UserID          string
+	SessionID       string
+	Scope           string
+	Namespace       string
+	Collection      string
+	TopKMemories    int
+	TopKKnowledge   int
+	MaxFacts        int
+	MaxThemes       int
 	MaxSummaryChars int
-	Instructions  string // hints for the reflector (e.g., "focus on user preferences")
+	Instructions    string // hints for the reflector (e.g., "focus on user preferences")
 }
 
 // KnowledgeMemoryReflectInput is the raw material for reflection.
@@ -55,13 +55,13 @@ type KnowledgeMemoryReflectInput struct {
 
 // KnowledgeMemoryReflection is the structured output of a reflection.
 type KnowledgeMemoryReflection struct {
-	Summary            string   `json:"summary"`
-	Themes             []string `json:"themes"`
-	Entities           []string `json:"entities"`
-	Facts              []string `json:"facts"`
-	SourceMemoryIDs    []string `json:"source_memory_ids"`
-	SourceKnowledgeIDs []string `json:"source_knowledge_ids"`
-	SourceChunkIDs     []string `json:"source_chunk_ids"`
+	Summary            string      `json:"summary"`
+	Themes             []string    `json:"themes"`
+	Entities           []string    `json:"entities"`
+	Facts              []string    `json:"facts"`
+	SourceMemoryIDs    []string    `json:"source_memory_ids"`
+	SourceKnowledgeIDs []string    `json:"source_knowledge_ids"`
+	SourceChunkIDs     []string    `json:"source_chunk_ids"`
 	ContextPack        ContextPack `json:"context_pack"`
 }
 
@@ -94,38 +94,38 @@ type KnowledgeMemoryRecallRequest struct {
 
 // KnowledgeMemoryRecallResponse contains fused results with context pack.
 type KnowledgeMemoryRecallResponse struct {
-	Query            string                    `json:"query"`
-	Memories         []types.MemorySearchHit   `json:"memories"`
-	Knowledge        []types.KnowledgeSearchHit `json:"knowledge"`
-	Entities         []string                  `json:"entities"`
-	ContextPack      ContextPack               `json:"context_pack"`
-	MemoryPlan       RetrievalPlan             `json:"memory_plan"`
-	MemoryDecision   RetrievalDecision         `json:"memory_decision"`
-	KnowledgePlan    RetrievalPlan             `json:"knowledge_plan"`
-	KnowledgeDecision RetrievalDecision        `json:"knowledge_decision"`
+	Query             string                     `json:"query"`
+	Memories          []types.MemorySearchHit    `json:"memories"`
+	Knowledge         []types.KnowledgeSearchHit `json:"knowledge"`
+	Entities          []string                   `json:"entities"`
+	ContextPack       ContextPack                `json:"context_pack"`
+	MemoryPlan        RetrievalPlan              `json:"memory_plan"`
+	MemoryDecision    RetrievalDecision          `json:"memory_decision"`
+	KnowledgePlan     RetrievalPlan              `json:"knowledge_plan"`
+	KnowledgeDecision RetrievalDecision          `json:"knowledge_decision"`
 }
 
 // KnowledgeMemoryConsolidateRequest reflects, stores summary, optionally promotes.
 type KnowledgeMemoryConsolidateRequest struct {
-	Reflect         KnowledgeMemoryReflectRequest
-	MemoryID        string
-	UserID          string
-	SessionID       string
-	Scope           string
-	Namespace       string
-	Role            string
-	Importance      float64
-	TTLSeconds      int
-	Metadata        map[string]any
+	Reflect            KnowledgeMemoryReflectRequest
+	MemoryID           string
+	UserID             string
+	SessionID          string
+	Scope              string
+	Namespace          string
+	Role               string
+	Importance         float64
+	TTLSeconds         int
+	Metadata           map[string]any
 	PromoteToKnowledge bool
-	Promotion       *PromoteToKnowledgeRequest
+	Promotion          *PromoteToKnowledgeRequest
 }
 
 // KnowledgeMemoryConsolidateResponse reports the full consolidation outcome.
 type KnowledgeMemoryConsolidateResponse struct {
-	Reflection KnowledgeMemoryReflection     `json:"reflection"`
-	Memory     *types.MemoryRecord           `json:"memory,omitempty"`
-	Knowledge  *types.KnowledgeRecord        `json:"knowledge,omitempty"`
+	Reflection KnowledgeMemoryReflection `json:"reflection"`
+	Memory     *types.MemoryRecord       `json:"memory,omitempty"`
+	Knowledge  *types.KnowledgeRecord    `json:"knowledge,omitempty"`
 }
 
 // PromoteToKnowledgeRequest promotes memories into durable knowledge.
@@ -152,11 +152,11 @@ type RetrievalPlan struct {
 
 // RetrievalFilters captures structured constraints.
 type RetrievalFilters struct {
-	Collection  string
-	UserID      string
-	SessionID   string
-	Scope       string
-	Namespace   string
+	Collection string
+	UserID     string
+	SessionID  string
+	Scope      string
+	Namespace  string
 }
 
 // RetrievalDecision explains how retrieval was resolved.

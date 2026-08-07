@@ -148,7 +148,7 @@ func TestStrengthWith_BaseMinRaisesZeroImportanceBaseline(t *testing.T) {
 	now := fixedNow()
 	m := MemoryRecord{Importance: 0, CreatedAt: now}
 
-	def := m.StrengthWith(now, nil)                    // BaseMin 0.4
+	def := m.StrengthWith(now, nil) // BaseMin 0.4
 	raised := m.StrengthWith(now, &StrengthConfig{BaseMin: 0.6})
 	lowed := m.StrengthWith(now, &StrengthConfig{BaseMin: 0.2})
 

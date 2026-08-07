@@ -116,8 +116,8 @@ func (g *GraphStore) ShortestPath(fromID, toID string) (*PathResult, error) {
 	}
 
 	visited := make(map[string]bool)
-	parent := make(map[string]string)   // child -> parent
-	edgeTo := make(map[string]string)    // child -> edge ID from parent
+	parent := make(map[string]string) // child -> parent
+	edgeTo := make(map[string]string) // child -> edge ID from parent
 	queue := []string{fromID}
 	visited[fromID] = true
 

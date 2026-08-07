@@ -15,12 +15,12 @@ import (
 
 // StrategyOptions configures the Hindsight recall strategy.
 type StrategyOptions struct {
-	BankID          string
-	Namespace       string
-	EntityNames     []string
-	Keywords        []string
-	RetrievalMode   string
-	UseKG           bool
+	BankID        string
+	Namespace     string
+	EntityNames   []string
+	Keywords      []string
+	RetrievalMode string
+	UseKG         bool
 }
 
 // Strategy is a memoryflow recall strategy plugin. It enriches recall requests
