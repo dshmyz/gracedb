@@ -45,7 +45,7 @@ func (t *GraphRAGToolbox) Definitions() []mcp.ToolDef {
 		{Name: "vector_search", Description: "Search a collection by vector or text query", InputSchema: map[string]any{"collection": "string", "query": "string", "query_vector": "[]float32", "top_k": "int"}},
 		{Name: "list_collections", Description: "List all collections", InputSchema: map[string]any{}},
 		{Name: "graph_query", Description: "Query a graph node and its neighbors", InputSchema: map[string]any{"node_id": "string", "direction": "string", "max_depth": "int"}},
-		{Name: "sparql_query", Description: "Run a SPARQL SELECT or ASK query over RDF", InputSchema: map[string]any{"query": "string"}},
+		{Name: "sparql_query", Description: "Run a SPARQL SELECT or ASK query over RDF; supports FILTER(var op value) with =, !=, <, <=, >, >=, ORDER BY var / ORDER BY DESC(var), and LIMIT n", InputSchema: map[string]any{"query": "string"}},
 		{Name: "list_memories", Description: "List memories in a scope/namespace bucket", InputSchema: map[string]any{"scope": "string", "user_id": "string", "session_id": "string", "namespace": "string", "top_k": "int"}},
 		{Name: "knowledge_summary", Description: "Summarize knowledge items matching a query in a collection", InputSchema: map[string]any{"collection": "string", "query": "string", "top_k": "int"}},
 	}
