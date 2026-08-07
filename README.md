@@ -408,6 +408,7 @@ db.RebuildIndex("docs")
 go run examples/main.go              # full API tour
 go run examples/llm_reflector        # wire your own LLM KnowledgeMemoryReflector
 go run examples/llm_extractor        # wire your own LLM entity/relation extractor
+go run examples/sparql_modifiers     # SPARQL FILTER / ORDER BY / LIMIT via embedded Go API
 ```
 
 ## Testing
