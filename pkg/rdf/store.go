@@ -14,15 +14,15 @@ import (
 )
 
 const (
-	TermIRI      = "iri"
-	TermLiteral  = "literal"
-	TermBNode    = "bnode"
+	TermIRI     = "iri"
+	TermLiteral = "literal"
+	TermBNode   = "bnode"
 
-	triplePrefix  = "rdf:t:"
-	subjIndex     = "rdf:s:"
-	predIndex     = "rdf:p:"
-	objIndex      = "rdf:o:"
-	nsPrefix      = "rdf:ns:"
+	triplePrefix = "rdf:t:"
+	subjIndex    = "rdf:s:"
+	predIndex    = "rdf:p:"
+	objIndex     = "rdf:o:"
+	nsPrefix     = "rdf:ns:"
 )
 
 // Term is an RDF term.
@@ -55,9 +55,9 @@ type TriplePattern struct {
 	SubjectVar   string
 	PredicateVar string
 	ObjectVar    string
-	Graph     string
-	Inferred  *bool
-	Limit     int
+	Graph        string
+	Inferred     *bool
+	Limit        int
 }
 
 // NewIRI creates an IRI term.

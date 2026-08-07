@@ -42,7 +42,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 - **属性图** — 节点/边 CRUD，BFS/DFS/最短路径遍历
 - **RDF/SPARQL** — N-Triples 导入导出，SPARQL SELECT/ASK，RDFS 推理，SHACL 验证
 - **GraphRAG 工具集** — 9 个开箱即用工具，供 LLM 编排调用
-- **MCP 服务** — Model Context Protocol 兼容，stdio 传输
+- **MCP 服务** — 完整 Model Context Protocol 服务器（工具 + 资源 + 提示词 + 能力协商），stdio 传输
 - **备份/恢复** — Badger native 全量备份
 - **OpenTelemetry** — 核心操作自动 span 和指标上报
 - **KnowledgeMemory** — 融合记忆+知识召回，支持 Reflect/Consolidate
@@ -259,10 +259,29 @@ for category, r := range groups {
 
 ### MCP 服务
 
+`db.MCPServer()` 将工具、资源、提示词三大能力簇组合为完整的 Model Context
+Protocol 服务器，是标准 MCP 客户端接入的推荐入口：
+
 ```go
-server := db.NewMCPServer("gracedb", "1.0.0")
+server := db.MCPServer()
 server.RunStdio(context.Background())
 ```
+
+一个完整服务器暴露：
+
+- **工具** — 15 个 GraphRAG 工具箱（`search_knowledge`、`save_memory`、
+  `vector_search`、`sparql_query` 等），任意 MCP 客户端均可调用。
+- **资源** — 可寻址的 `gracedb://` URI，按需实时读取，例如
+  `gracedb://memory/{id}`、`gracedb://knowledge/{collection}/{id}`、
+  `gracedb://graph/node/{id}`、`gracedb://rdf/triple/{id}` 及
+  `gracedb://collections`。
+- **提示词** — 四个模板（`memory_augmented_reply`、`knowledge_qa`、
+  `consolidation`、`graph_rag_expand`），渲染为携带实时数据库上下文的
+  消息序列。
+- **能力协商** — `initialize` 握手根据启用的能力簇进行通告；打开 DB 时传入
+  `gracedb.WithCapabilities(tools, resources, prompts bool)` 可裁减暴露范围。
+
+如需仅工具的服务器（向后兼容），继续使用 `db.NewMCPServer(name, version)`。
 
 ### 备份与恢复
 

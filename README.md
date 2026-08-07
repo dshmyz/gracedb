@@ -52,7 +52,7 @@ OpenTelemetry hooks.
 - **Property Graph** — node/edge CRUD, BFS/DFS/shortest path traversal
 - **RDF/SPARQL** — N-Triples import/export, SPARQL SELECT/ASK, RDFS inference, SHACL validation
 - **GraphRAG Toolbox** — 9 built-in tools for LLM orchestration
-- **MCP Service** — Model Context Protocol compatible, stdio transport
+- **MCP Service** — full Model Context Protocol server (tools + resources + prompts + capability negotiation), stdio transport
 - **Backup/Restore** — protocol-agnostic snapshot, restorable across storage engines
 - **OpenTelemetry** — automatic spans and metrics on core operations
 - **KnowledgeMemory** — fused memory + knowledge recall with reflection and consolidation
@@ -326,10 +326,32 @@ for category, r := range groups {
 
 ### MCP Server
 
+`db.MCPServer()` composes the tools, resources and prompts clusters into one
+complete Model Context Protocol server — the drop-in entry point for standard
+MCP clients:
+
 ```go
-server := db.NewMCPServer("gracedb", "1.0.0")
+server := db.MCPServer()
 server.RunStdio(context.Background())
 ```
+
+A full server exposes:
+
+- **Tools** — the 15-tool GraphRAG toolbox (`search_knowledge`, `save_memory`,
+  `vector_search`, `sparql_query`, …), callable from any MCP client.
+- **Resources** — addressable `gracedb://` URIs read live on demand, e.g.
+  `gracedb://memory/{id}`, `gracedb://knowledge/{collection}/{id}`,
+  `gracedb://graph/node/{id}`, `gracedb://rdf/triple/{id}` and
+  `gracedb://collections`.
+- **Prompts** — four templates (`memory_augmented_reply`, `knowledge_qa`,
+  `consolidation`, `graph_rag_expand`) that render to message sequences with
+  live database context.
+- **Capabilities** — an `initialize` handshake advertises the enabled clusters;
+  pass `gracedb.WithCapabilities(tools, resources, prompts bool)` when opening
+  the DB to trim them.
+
+For a tools-only server (backward compatible), keep using
+`db.NewMCPServer(name, version)`.
 
 ### Backup & Restore
 
