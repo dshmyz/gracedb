@@ -228,14 +228,149 @@ func (s *Store) Query(pattern TriplePattern) ([]Triple, error) {
 
 // SPARQLSelect executes a simplified SPARQL SELECT.
 func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
-	patterns, variables, mods, err := parseSimplifiedSPARQL(query)
+	groups, variables, mods, err := parseSimplifiedSPARQL(query)
 	if err != nil {
 		return nil, err
 	}
-	if len(patterns) == 0 {
+	if len(groups) == 0 {
 		return nil, nil
 	}
 
+	// Evaluate each union branch independently from an empty seed, applying any
+	// OPTIONAL groups inside, then merge: the result set is the union of all
+	// branches' bindings (deduplicated).
+	var bindings []map[string]Term
+	for _, g := range groups {
+		groupResult, err := s.evalGroup(g)
+		if err != nil {
+			return nil, err
+		}
+		bindings = mergeBindings(bindings, groupResult)
+	}
+
+	// Project only requested variables.
+	if len(variables) > 0 {
+		for i, b := range bindings {
+			proj := make(map[string]Term)
+			for _, v := range variables {
+				if val, ok := b[v]; ok {
+					proj[v] = val
+				}
+			}
+			bindings[i] = proj
+		}
+	}
+
+	// Apply solution modifiers: FILTER, then ORDER BY, then OFFSET, then LIMIT.
+	if mods.FilterVal != nil && mods.FilterVar != "" {
+		filtered := bindings[:0]
+		for _, b := range bindings {
+			if t, ok := b[mods.FilterVar]; ok && evalFilter(t, mods.FilterOp, *mods.FilterVal) {
+				filtered = append(filtered, b)
+			}
+		}
+		bindings = filtered
+	}
+	if mods.OrderVar != "" {
+		bindings = sortBindings(bindings, mods.OrderVar, mods.OrderDesc)
+	}
+	if mods.Offset > 0 {
+		if mods.Offset >= len(bindings) {
+			return []map[string]Term{}, nil
+		}
+		bindings = bindings[mods.Offset:]
+	}
+	if mods.Limit > 0 && len(bindings) > mods.Limit {
+		bindings = bindings[:mods.Limit]
+	}
+
+	return bindings, nil
+}
+
+// evalGroup evaluates one WHERE branch: the main conjunctive patterns, then each
+// OPTIONAL { ... } group as a left outer join (rows are kept even when the
+// optional patterns do not match, with the optional variables left unbound).
+func (s *Store) evalGroup(g whereGroup) ([]map[string]Term, error) {
+	bindings, err := s.evalPatternGroup(g.main)
+	if err != nil {
+		return nil, err
+	}
+	for _, opt := range g.optional {
+		bindings = s.applyOptional(bindings, opt)
+	}
+	return bindings, nil
+}
+
+// applyOptional performs a left outer join of each input binding with an
+// OPTIONAL group: every way to extend the binding that satisfies the optional
+// patterns is emitted; if none exists, the original binding is kept as-is.
+func (s *Store) applyOptional(bindings []map[string]Term, opt []TriplePattern) []map[string]Term {
+	var out []map[string]Term
+	for _, b := range bindings {
+		extended, ok := s.tryExtend(b, opt)
+		if ok {
+			out = append(out, extended...)
+		} else {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// tryExtend returns every binding that extends seed by satisfying the given
+// conjunctive patterns, and whether at least one extension exists.
+func (s *Store) tryExtend(seed map[string]Term, patterns []TriplePattern) ([]map[string]Term, bool) {
+	results := []map[string]Term{seed}
+	for _, p := range patterns {
+		var next []map[string]Term
+		for _, b := range results {
+			resolved := p
+			if resolved.Subject == nil && p.SubjectVar != "" {
+				if v, ok := b[p.SubjectVar]; ok {
+					resolved.Subject = &v
+				}
+			}
+			if resolved.Predicate == nil && p.PredicateVar != "" {
+				if v, ok := b[p.PredicateVar]; ok {
+					resolved.Predicate = &v
+				}
+			}
+			if resolved.Object == nil && p.ObjectVar != "" {
+				if v, ok := b[p.ObjectVar]; ok {
+					resolved.Object = &v
+				}
+			}
+
+			triples, err := s.Query(resolved)
+			if err != nil {
+				continue
+			}
+			for _, t := range triples {
+				newBinding := copyMap(b)
+				if p.Subject == nil && p.SubjectVar != "" {
+					newBinding[p.SubjectVar] = t.Subject
+				}
+				if p.Predicate == nil && p.PredicateVar != "" {
+					newBinding[p.PredicateVar] = t.Predicate
+				}
+				if p.Object == nil && p.ObjectVar != "" {
+					newBinding[p.ObjectVar] = t.Object
+				}
+				next = append(next, newBinding)
+			}
+		}
+		if len(next) == 0 {
+			return nil, false // no extension satisfies this pattern
+		}
+		results = next
+	}
+	return results, true
+}
+
+// evalPatternGroup runs a single conjunctive group of triple patterns against an
+// empty seed binding, returning every satisfying binding (SPARQL join semantics).
+// Each union branch is evaluated through this function.
+func (s *Store) evalPatternGroup(patterns []TriplePattern) ([]map[string]Term, error) {
 	bindings := []map[string]Term{{}}
 
 	for _, p := range patterns {
@@ -281,40 +416,47 @@ func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
 		bindings = next
 	}
 
-	// Project only requested variables.
-	if len(variables) > 0 {
-		for i, b := range bindings {
-			proj := make(map[string]Term)
-			for _, v := range variables {
-				if val, ok := b[v]; ok {
-					proj[v] = val
-				}
-			}
-			bindings[i] = proj
-		}
-	}
-
-	// Apply solution modifiers: FILTER, then ORDER BY, then LIMIT.
-	if mods.FilterVal != nil && mods.FilterVar != "" {
-		filtered := bindings[:0]
-		for _, b := range bindings {
-			if t, ok := b[mods.FilterVar]; ok && evalFilter(t, mods.FilterOp, *mods.FilterVal) {
-				filtered = append(filtered, b)
-			}
-		}
-		bindings = filtered
-	}
-	if mods.OrderVar != "" {
-		bindings = sortBindings(bindings, mods.OrderVar, mods.OrderDesc)
-	}
-	if mods.Limit > 0 && len(bindings) > mods.Limit {
-		bindings = bindings[:mods.Limit]
-	}
-
 	return bindings, nil
 }
 
-// evalFilter evaluates a single comparison between a bound term and a filter
+// mergeBindings appends the bindings in add into acc, dropping full duplicates
+// (two bindings equal on every bound variable) so the UNION result is a set.
+func mergeBindings(acc, add []map[string]Term) []map[string]Term {
+	seen := make(map[string]bool, len(acc))
+	for _, b := range acc {
+		seen[bindingKey(b)] = true
+	}
+	for _, b := range add {
+		k := bindingKey(b)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		acc = append(acc, b)
+	}
+	return acc
+}
+
+// bindingKey renders a stable unique key for a binding so full duplicates can be
+// detected during UNION merging.
+func bindingKey(b map[string]Term) string {
+	vars := make([]string, 0, len(b))
+	for v := range b {
+		vars = append(vars, v)
+	}
+	sort.Strings(vars)
+	var sb strings.Builder
+	for _, v := range vars {
+		sb.WriteString(v)
+		sb.WriteByte('=')
+		sb.WriteString(b[v].Kind)
+		sb.WriteByte('|')
+		sb.WriteString(b[v].Value)
+		sb.WriteByte(0)
+	}
+	return sb.String()
+}
+
 // value. Numeric terms compare numerically when both sides parse as numbers;
 // otherwise they compare as strings.
 func evalFilter(got Term, op string, want Term) bool {

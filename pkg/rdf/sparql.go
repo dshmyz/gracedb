@@ -10,7 +10,8 @@ import (
 
 // solutionModifiers carries the post-query solution modifiers we support on a
 // simplified subset: FILTER (comparison on one projected variable), ORDER BY
-// (one variable, ASC/DESC) and LIMIT. Their zero values mean "not present".
+// (one variable, ASC/DESC), OFFSET and LIMIT. Their zero values mean "not
+// present".
 type solutionModifiers struct {
 	FilterVar string // variable being filtered, e.g. "?n"
 	FilterOp  string // "=", "!=", "<", "<=", ">", ">="
@@ -19,14 +20,26 @@ type solutionModifiers struct {
 	OrderVar  string // variable to order by, e.g. "?n" ("" = no ORDER BY)
 	OrderDesc bool
 
-	Limit int // >0 = apply LIMIT
+	Offset int // >0 = skip this many leading rows
+	Limit  int // >0 = apply LIMIT
+}
+
+// whereGroup is one alternation branch of the WHERE clause: a conjunctive run of
+// triple patterns plus any OPTIONAL { ... } groups that extend matching rows via
+// a left outer join.
+type whereGroup struct {
+	main     []TriplePattern   // conjunctive patterns (must match)
+	optional [][]TriplePattern // OPTIONAL groups, each a left-outer-join extension
 }
 
 // parseSimplifiedSPARQL parses a simplified SPARQL query.
 // Supports: SELECT ?var WHERE { ... } and ASK WHERE { ... }, with optional
-// FILTER(...) inside the WHERE block and trailing ORDER BY ?var / LIMIT N
-// solution modifiers.
-func parseSimplifiedSPARQL(query string) ([]TriplePattern, []string, solutionModifiers, error) {
+// FILTER(...) inside the WHERE block, a top-level `{ ... } UNION { ... }`
+// alternation, OPTIONAL { ... } left-outer-join groups, and trailing
+// ORDER BY / OFFSET / LIMIT solution modifiers.
+// The returned groups are the union branches: each group is a whereGroup whose
+// main patterns are joined conjunctively and whose optional groups extend rows.
+func parseSimplifiedSPARQL(query string) ([]whereGroup, []string, solutionModifiers, error) {
 	query = strings.TrimSpace(query)
 	upper := strings.ToUpper(query)
 
@@ -67,8 +80,9 @@ func parseSimplifiedSPARQL(query string) ([]TriplePattern, []string, solutionMod
 	}
 	whereClause := query[whereStart+1 : bodyEnd]
 
-	// Pull the FILTER(...) predicate out of the WHERE body before triple parsing.
-	patterns, filter, err := parseWhereClause(whereClause)
+	// Pull the FILTER(...) predicate out of the WHERE body, then split any
+	// top-level UNION branches before triple parsing.
+	body, filter, err := extractFilterAndSplitUnion(whereClause)
 	if err != nil {
 		return nil, vars, solutionModifiers{}, err
 	}
@@ -76,7 +90,141 @@ func parseSimplifiedSPARQL(query string) ([]TriplePattern, []string, solutionMod
 		mods.FilterVar, mods.FilterOp, mods.FilterVal = filter.Var, filter.Op, filter.Val
 	}
 
-	return patterns, vars, mods, nil
+	var groups []whereGroup
+	for _, branch := range body {
+		g, err := parseWhereBranch(branch)
+		if err != nil {
+			return nil, vars, solutionModifiers{}, err
+		}
+		groups = append(groups, g)
+	}
+
+	return groups, vars, mods, nil
+}
+
+// parseWhereBranch parses one union branch into a whereGroup, splitting out any
+// top-level OPTIONAL { ... } groups from the main conjunctive patterns.
+func parseWhereBranch(branch string) (whereGroup, error) {
+	parts := splitOptionalGroups(branch)
+	mainPatterns, err := parseTriplePatterns(parts.main)
+	if err != nil {
+		return whereGroup{}, err
+	}
+	g := whereGroup{main: mainPatterns}
+	for _, opt := range parts.optional {
+		p, err := parseTriplePatterns(opt)
+		if err != nil {
+			return whereGroup{}, err
+		}
+		g.optional = append(g.optional, p)
+	}
+	return g, nil
+}
+
+// optionalParts carries the result of splitting a branch: the main triple
+// section and each OPTIONAL group's inner contents, in order.
+type optionalParts struct {
+	main     string
+	optional []string
+}
+
+// splitOptionalGroups splits a branch body on top-level OPTIONAL { ... } groups,
+// returning the main patterns (with the groups removed) and each OPTIONAL
+// group's inner content in order.
+func splitOptionalGroups(branch string) optionalParts {
+	trimmed := strings.TrimSpace(branch)
+	if trimmed == "" {
+		return optionalParts{}
+	}
+
+	upper := strings.ToUpper(trimmed)
+	inQuotes, inAngle := false, false
+	depth := 0
+
+	var optOpen []struct{ kw, brace int } // in-flight OPTIONAL groups (stack)
+
+	// Build the main text by dropping the OPTIONAL groups. We record the raw
+	// spans to excise and remember their inner contents.
+	type span struct{ start, end int }
+	var drop []span
+	innerOf := map[int]string{} // open index -> inner content
+
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		switch {
+		case c == '"':
+			inQuotes = !inQuotes
+		case c == '<':
+			inAngle = true
+		case c == '>':
+			inAngle = false
+		case (c == '{' || c == '(') && !inQuotes && !inAngle:
+			if depth == 0 && c == '{' {
+				if ks, ok := keywordStart(upper, i, "OPTIONAL"); ok {
+					optOpen = append(optOpen, struct{ kw, brace int }{ks, i}) // span starts at the keyword
+				}
+			}
+			depth++
+		case (c == '}' || c == ')') && !inQuotes && !inAngle:
+			depth--
+			if depth == 0 && len(optOpen) > 0 {
+				g := optOpen[len(optOpen)-1]
+				optOpen = optOpen[:len(optOpen)-1]
+				innerOf[g.kw] = trimmed[g.brace+1 : i] // inner content (excl. braces)
+				drop = append(drop, span{g.kw, i})
+			}
+		}
+	}
+
+	var main strings.Builder
+	pos := 0
+	for _, sp := range drop {
+		if sp.start > pos {
+			main.WriteString(trimmed[pos:sp.start])
+		}
+		pos = sp.end + 1
+	}
+	if pos < len(trimmed) {
+		main.WriteString(trimmed[pos:])
+	}
+	// Rebuild optional list in original order.
+	ordered := make([]string, 0, len(drop))
+	for _, sp := range drop {
+		ordered = append(ordered, strings.TrimSpace(innerOf[sp.start]))
+	}
+
+	return optionalParts{main: strings.TrimSpace(main.String()), optional: ordered}
+}
+
+// keywordStart reports whether the standalone keyword kw immediately precedes
+// offset i (i points just beyond the keyword-slot, at the following `{`) in s,
+// after skipping whitespace, and returns the keyword's start index. It rejects
+// alphanumeric-prefixed tokens such as "XOPTIONAL" so they do not match.
+func keywordStart(s string, i int, kw string) (int, bool) {
+	// Skip whitespace immediately before i.
+	j := i - 1
+	for j >= 0 {
+		switch s[j] {
+		case ' ', '\t', '\n', '\r':
+			j--
+			continue
+		}
+		break
+	}
+	start := j - len(kw) + 1
+	if start < 0 {
+		return 0, false
+	}
+	if s[start:j+1] != kw {
+		return 0, false
+	}
+	if start-1 >= 0 {
+		prev := s[start-1]
+		if prev >= 'A' && prev <= 'Z' || prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' || prev == '_' {
+			return 0, false
+		}
+	}
+	return start, true
 }
 
 func parseTriplePatterns(clause string) ([]TriplePattern, error) {
@@ -237,6 +385,7 @@ type filterExpr struct {
 // tailModifiers are parsed from the text that trails the WHERE block.
 var (
 	orderByRe = regexp.MustCompile(`(?i)ORDER\s+BY\s+(DESC\s*\(\s*)?(\?|\$)([A-Za-z0-9_]+)\s*\)?`)
+	offsetRe  = regexp.MustCompile(`(?i)OFFSET\s+(\d+)`)
 	limitRe   = regexp.MustCompile(`(?i)LIMIT\s+(\d+)`)
 )
 
@@ -269,9 +418,9 @@ func findCloseBrace(s string, open int) int {
 	return -1
 }
 
-// parseTailModifiers parses optional ORDER BY / LIMIT solution modifiers that
-// trail the WHERE block. It returns the modifiers and the index of the WHERE
-// closing brace (so the caller can slice out the WHERE body).
+// parseTailModifiers parses optional ORDER BY / OFFSET / LIMIT solution
+// modifiers that trail the WHERE block. It returns the modifiers and the index
+// of the WHERE closing brace (so the caller can slice out the WHERE body).
 func parseTailModifiers(query string) (solutionModifiers, int, error) {
 	open := strings.Index(query, "{")
 	if open < 0 {
@@ -284,6 +433,12 @@ func parseTailModifiers(query string) (solutionModifiers, int, error) {
 
 	var mods solutionModifiers
 	tail := query[close+1:]
+
+	if m := offsetRe.FindStringSubmatch(tail); m != nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(m[1])); err == nil && n > 0 {
+			mods.Offset = n
+		}
+	}
 
 	if m := limitRe.FindStringSubmatch(tail); m != nil {
 		if n, err := strconv.Atoi(strings.TrimSpace(m[1])); err == nil && n > 0 {
@@ -298,15 +453,119 @@ func parseTailModifiers(query string) (solutionModifiers, int, error) {
 	return mods, close, nil
 }
 
-// parseWhereClause splits a WHERE body into its triple patterns and an optional
-// FILTER(...) comparison group.
-func parseWhereClause(clause string) ([]TriplePattern, *filterExpr, error) {
+// extractFilterAndSplitUnion removes an optional top-level FILTER(...) group
+// from the WHERE body and then splits the body into top-level UNION branches.
+// When there is no UNION, body contains a single branch holding the whole
+// (filter-stripped) clause. Each returned branch is the inner content of one
+// `{ ... }` alternation member, ready for triple-pattern parsing.
+func extractFilterAndSplitUnion(clause string) ([]string, *filterExpr, error) {
+	// Pull out a single FILTER(...) comparison group first (shared across branches).
 	filter, rest := extractFilter(clause)
-	patterns, err := parseTriplePatterns(rest)
-	if err != nil {
-		return nil, nil, err
+
+	// Split on top-level `} UNION {` boundaries (brace-depth 0). The legacy
+	// non-union body has no wrapping braces, so it stays a single branch.
+	branches := splitUnionBranches(rest)
+	if len(branches) == 0 {
+		return nil, nil, fmt.Errorf("invalid SPARQL: empty WHERE body")
 	}
-	return patterns, filter, nil
+	return branches, filter, nil
+}
+
+// splitUnionBranches splits a WHERE body on top-level UNION alternations. Each
+// branch is a `{ ... }` group; the returned strings are the groups' inner
+// contents, or the whole body unchanged when it is a single ungrouped clause.
+func splitUnionBranches(clause string) []string {
+	trimmed := strings.TrimSpace(clause)
+	if trimmed == "" {
+		return nil
+	}
+
+	// Collect the byte start of each top-level UNION keyword. At brace-depth 0,
+	// a `}` followed (over whitespace) by the UNION keyword marks a boundary;
+	// branches are sliced between consecutive keyword positions.
+	upper := strings.ToUpper(trimmed)
+	var unions []int
+	inQuotes, inAngle := false, false
+	depth := 0
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		switch {
+		case c == '"':
+			inQuotes = !inQuotes
+		case c == '<':
+			inAngle = true
+		case c == '>':
+			inAngle = false
+		case (c == '{' || c == '(') && !inQuotes && !inAngle:
+			depth++
+		case (c == '}' || c == ')') && !inQuotes && !inAngle:
+			depth--
+			if depth == 0 && unionFollows(upper, trimmed, i+1) {
+				unions = append(unions, nextNonSpace(trimmed, i+1))
+			}
+		}
+	}
+
+	if len(unions) == 0 {
+		// No UNION: a single group. Strip one level of wrapping braces if present
+		// (they appear when the whole body is bracketed), else return as-is.
+		return []string{unwrapSingleGroup(trimmed)}
+	}
+
+	const kwLen = len("UNION")
+	branches := make([]string, 0, len(unions)+1)
+	branches = append(branches, unwrapSingleGroup(trimmed[:unions[0]]))
+	for k := 0; k < len(unions)-1; k++ {
+		branches = append(branches, unwrapSingleGroup(trimmed[unions[k]+kwLen:unions[k+1]]))
+	}
+	branches = append(branches, unwrapSingleGroup(trimmed[unions[len(unions)-1]+kwLen:]))
+	return branches
+}
+
+// unionFollows reports whether the next non-whitespace token at or after from
+// (in the case-normalized s) is the standalone UNION keyword, delimited so that
+// e.g. "UNIONIZED" or "XUNION" do not match.
+func unionFollows(s, raw string, from int) bool {
+	i := nextNonSpace(raw, from)
+	if i < 0 || i+5 > len(s) {
+		return false
+	}
+	if s[i:i+5] != "UNION" {
+		return false
+	}
+	after := i + 5
+	if after < len(s) {
+		next := s[after]
+		if next >= 'A' && next <= 'Z' || next >= 'a' && next <= 'z' || next >= '0' && next <= '9' || next == '_' {
+			return false // part of a longer identifier
+		}
+	}
+	return true
+}
+
+// nextNonSpace returns the index of the first non-space rune at or after from
+// in s, or -1 when none exists.
+func nextNonSpace(s string, from int) int {
+	for i := from; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// unwrapSingleGroup strips one level of wrapping `{ ... }` from a branch when
+// present, so triple-pattern parsing sees the inner content. Trims the result.
+func unwrapSingleGroup(branch string) string {
+	branch = strings.TrimSpace(branch)
+	if strings.HasPrefix(branch, "{") {
+		if c := findCloseBrace(branch, 0); c == len(branch)-1 {
+			return strings.TrimSpace(branch[1:c])
+		}
+	}
+	return branch
 }
 
 // extractFilter finds a FILTER(<var> <op> <value>) group in the WHERE body and

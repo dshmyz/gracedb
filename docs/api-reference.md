@@ -395,15 +395,25 @@ RDF 存储通过 `db.RDF()` 访问。
 ### `(*rdf.Store).SPARQLSelect(query string) ([]map[string]rdf.Term, error)`
 
 简化 SPARQL SELECT 查询。支持可选解决方案修饰符 `FILTER(<var> <op> <值>)`
-（`=` `!=` `<` `<=` `>` `>=`）、`ORDER BY <var>` / `ORDER BY DESC(<var>)` 与
-`LIMIT <n>`。
+（`=` `!=` `<` `<=` `>` `>=`）、`ORDER BY <var>` / `ORDER BY DESC(<var>)`、
+`OFFSET <n>` 与 `LIMIT <n>`；WHERE 内还支持 `{ ... } UNION { ... }` 析取分支与
+`OPTIONAL { ... }` 左外连接组。
 
 ```go
 results, _ := store.SPARQLSelect(`SELECT ?s ?p ?o WHERE { ?s ?p ?o . }`)
 
-// FILTER + ORDER BY DESC + LIMIT 组合
+// FILTER + ORDER BY DESC + OFFSET + LIMIT 组合
 top, _ := store.SPARQLSelect(
-    `SELECT ?p ?n WHERE { ?p <http://schema.org/name> ?n FILTER(?n >= "B") } ORDER BY DESC(?n) LIMIT 2`)
+    `SELECT ?p ?n WHERE { ?p <http://schema.org/name> ?n FILTER(?n >= "B") } ORDER BY DESC(?n) OFFSET 1 LIMIT 2`)
+
+// UNION 析取 + OPTIONAL
+names, _ := store.SPARQLSelect(`
+    SELECT ?p ?n ?a WHERE {
+      { ?p <http://ex.com/type> "person" . ?p <http://schema.org/name> ?n }
+      UNION
+      { ?p <http://ex.com/type> "city"   . ?p <http://schema.org/name> ?n }
+      OPTIONAL { ?p <http://schema.org/age> ?a }
+    }`)
 ```
 
 ### `(*rdf.Store).SPARQLAsk(query string) (bool, error)`

@@ -29,7 +29,7 @@ OpenTelemetry hooks.
 |------|---------------|
 | LLM-driven entity extraction | Built-in extraction is heuristic; callers can inject LLM extractors. |
 | LLM Reflect | Built-in reflection is rule-based; callers can inject LLM reflectors. |
-| SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, and LIMIT; full SPARQL 1.1 (UNION, OPTIONAL, aggregates) is not yet supported. |
+| SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, OFFSET, LIMIT, and `{...} UNION {...}` alternation; `OPTIONAL { }` left-outer-join groups. Full SPARQL 1.1 (aggregates, subqueries) is not yet supported. |
 | GraphRAG workflows | Useful pipeline primitives, not a full managed RAG product. |
 | Index recovery | Stored vectors are durable and searchable after reopen; indexes load lazily on first search (from snapshot or rebuilt from vectors), auto-rebuilding from vectors if a snapshot is corrupt; production deployments should still add crash/recovery validation for their workload. |
 
