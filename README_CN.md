@@ -307,6 +307,7 @@ db.RebuildIndex("docs") // 重建 FTS 索引
 ```bash
 go run examples/main.go              # 完整 API 演示
 go run examples/llm_reflector        # 接入自定义 LLM KnowledgeMemoryReflector
+go run examples/llm_extractor        # 接入自定义 LLM 实体/关系提取器
 ```
 
 ## 测试
