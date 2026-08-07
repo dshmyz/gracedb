@@ -4,7 +4,7 @@ Go Embedded AI Memory + Knowledge Graph Database
 
 ## Overview
 
-gracedb is a Go embedded AI memory and knowledge graph database built on Badger KV storage. It provides vector search, full-text search, knowledge management, session management, property graphs, RDF/SPARQL, and MCP services — all in a single, zero-external-dependency library.
+gracedb is a Go embedded AI memory and knowledge graph database built on a pluggable KV backend (Badger by default). It provides vector search, full-text search, knowledge management, session management, property graphs, RDF/SPARQL, and MCP services — all in a single, zero-external-dependency library.
 
 ## Maturity
 
@@ -53,7 +53,7 @@ OpenTelemetry hooks.
 - **RDF/SPARQL** — N-Triples import/export, SPARQL SELECT/ASK, RDFS inference, SHACL validation
 - **GraphRAG Toolbox** — 9 built-in tools for LLM orchestration
 - **MCP Service** — Model Context Protocol compatible, stdio transport
-- **Backup/Restore** — Badger native full backup
+- **Backup/Restore** — protocol-agnostic snapshot, restorable across storage engines
 - **OpenTelemetry** — automatic spans and metrics on core operations
 - **KnowledgeMemory** — fused memory + knowledge recall with reflection and consolidation
 - **Auto-Retain** — automatic fact extraction during conversation
@@ -135,10 +135,15 @@ db, _ := gracedb.Open("/tmp/data",
 │         GraphStore / RDF                     │  ← Graph engine
 │  Nodes/Edges/Traversal/SPARQL/RDFS/SHACL     │
 ├─────────────────────────────────────────────┤
-│         Badger v4                            │  ← Storage engine
-│  LSM-tree / MVCC / ACID                      │
+│          KVBackend interface                 │  ← Pluggable storage seam
+│  Update / View / Backup / Restore / Sync     │
+├─────────────────────────────────────────────┤
+│         badgerKV  |  memkv (in-memory)       │  ← Storage engines
+│  LSM-tree / MVCC / ACID  |  zero-dep         │
 └─────────────────────────────────────────────┘
 ```
+
+The storage engine is fully pluggable through the `KVBackend` interface ([pkg/store/kv.go](pkg/store/kv.go)). By default gracedb uses `badgerKV` (Badger v4); pass `store.NewMemKV()` via `WithKVBackend` ([pkg/gracedb/db.go](pkg/gracedb/db.go)) to run on a pure in-memory engine:
 
 ## Usage Examples
 
@@ -388,7 +393,7 @@ go test -bench=. ./pkg/store/  # Benchmarks
 gracedb is inspired by and built upon the work of these excellent projects:
 
 - **[CortexDB](https://github.com/liliang-cn/cortexdb)** — gracedb targets CortexDB feature parity as its design reference. The KnowledgeMemory, AutoRetain, GraphRAG toolbox, and MemoryFlow workflows are all modeled after CortexDB's architecture and APIs.
-- **[Badger](https://github.com/dgraph-io/badger)** — gracedb uses Badger as its underlying storage engine. Badger's high-performance LSM-tree, MVCC, and ACID transaction support make gracedb's embedded design possible.
+- **[Badger](https://github.com/dgraph-io/badger)** — gracedb's default storage engine via the `badgerKV` backend. Badger's high-performance LSM-tree, MVCC, and ACID transaction support make gracedb's embedded design possible. The `KVBackend` interface allows swapping it for other engines (e.g. the in-memory `memkv`).
 
 ## License
 

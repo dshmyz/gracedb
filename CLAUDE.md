@@ -9,7 +9,7 @@ gracedb 是一个基于 Badger KV 存储的 Go 嵌入式 AI 记忆与知识图�
 | 类别 | 技术 |
 |------|------|
 | 语言 | Go 1.23 |
-| 存储引擎 | Badger v4 (dgraph-io/badger/v4) |
+| 存储引擎 | 可插拔 KVBackend：默认 Badger v4；内置 memkv（纯内存） |
 | 向量索引 | HNSW, IVF, Flat, LSH (自实现) |
 | 量化 | 标量量化、乘积量化 (自实现) |
 | UUID | google/uuid |
@@ -44,7 +44,10 @@ gracedb/
     │   ├── testutil.go      # 测试工具 (mockEmbedder, testDB)
     │   ├── backup.go        # 备份/恢复 API
     │   └── trace.go         # OpenTelemetry span + metrics
-    ├── store/               # Badger 持久化层
+    ├── store/               # 持久化层（可插拔 KVBackend）
+    │   ├── kv.go            # KVBackend 接口（定义在 pkg/types）别名
+    │   ├── badgerkv.go      # Badger 后端适配（默认引擎）
+    │   ├── memkv.go         # 纯内存后端（零依赖，测试/验证引擎替换）
     │   ├── store.go         # BadgerStore 封装（含索引管理）
     │   ├── collection.go    # Collection CRUD
     │   ├── crud.go          # Embedding CRUD
@@ -137,11 +140,12 @@ go mod tidy
 ## 架构设计
 
 - **Functional Options 模式**：`Open(path, opts...)` 通过 `Option` 函数配置 DB
-- **分层架构**：`gracedb`（门面层）→ `store`（持久化层）→ Badger（存储引擎）
+- **分层架构**：`gracedb`（门面层）→ `store`（持久化层）→ `KVBackend`（可插拔存储接口）→ Badger / memkv（存储引擎）
+- **可插拔存储**：`store.KVBackend`（定义在 `pkg/types`）抽象事务与有序迭代；`WithKVBackend` 注入任意后端，内置 `store.NewMemKV()` 纯内存引擎用于测试与零依赖运行
 - **Embedder 接口化**：`types.Embedder` 接口支持 OpenAI、Ollama 等后端
 - **向量索引**：HNSW/IVF/Flat/LSH，通过 `Config.IndexType` 配置，Upsert 同步更新内存索引
-- **索引持久化**：`LoadIndex`/`SaveIndex` 序列化索引快照到 Badger
-- **备份/恢复**：基于 Badger native backup API
+- **索引持久化**：`LoadIndex`/`SaveIndex` 序列化索引快照到 KV 后端
+- **备份/恢复**：基于协议无关的 KV 快照格式（`writeKVSnapshot`/`readKVSnapshot`），可跨引擎迁移
 - **OpenTelemetry**：核心操作自动 span 创建和指标上报，未配置 exporter 时零损耗
 
 ## 编码规范
@@ -156,7 +160,8 @@ go mod tidy
 
 ## 注意事项
 
-- Badger 需要调用 `Close()` 确保数据刷盘
+- Badger 需要调用 `Close()` 确保数据刷盘；memkv 为纯内存（`Close` 即丢弃数据）
+- KV 事务语义：`Update` 出错整体回滚；`View` 只读（Set/Delete 报错）；迭代按键升序且按前缀收敛
 - FTS 索引 key 格式为 `fts:<token>:<collectionID>:<embeddingID>`
 - `UpsertBatch` 返回新创建的 embedding ID 列表
 - Embedder 为 nil 时 `InsertText` 返回 `ErrEmbedderNotConfigured`

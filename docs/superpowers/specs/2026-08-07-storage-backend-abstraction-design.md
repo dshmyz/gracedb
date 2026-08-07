@@ -1,6 +1,6 @@
 # 存储引擎可替换化（后端抽象）设计
 
-> 状态：**草稿，待审阅**
+> 状态：**已实现（全部阶段完成）**
 > 日期：2026-08-07
 > 范围：抽离 KV 事务后端接口，让 graph / rdf / backup 摆脱对 `*badger.DB` 的硬依赖，并通过一个真实的内存 KV 引擎验证"可替换"成立。
 
@@ -206,13 +206,13 @@ package memkv // pkg/store/memkv
 
 ## 8. 分阶段实施（每步全绿再进下一步）
 
-1. **KVBackend 接口落位 + `badgerKV` 实现 + 编译期断言**（`var _ KVBackend = (*badgerKV)(nil)`），store 主包 `s.View/s.Update` 迁到 `s.kv`。此步 graph/rdf/backup 未动，回归验证 store 全绿。
-2. **graph 迁移** + graph 现有测试全绿（badger 路径行为不变）。
-3. **rdf 迁移** + rdf 测试全绿。
-4. **memkv 引擎** 实现 + 同构夹具测试（graph/rdf/store 各在 memkv 上跑）。
-5. **backup 协议无关化**（KV 快照）+ 往返测试。
-6. **`WithKVBackend` 接线**到 `gracedb.Open`；跑全仓回归 + 示例。
-7. **文档更新**：README / 架构说明标注"可替换存储后端 + badger 默认 + memkv 验证"；备份格式变更说明。
+1. **[已完成]** **KVBackend 接口落位 + `badgerKV` 实现 + 编译期断言**（`var _ KVBackend = (*badgerKV)(nil)`），store 主包 `s.View/s.Update` 迁到 `s.kv`。
+2. **[已完成]** **graph 迁移** + graph 现有测试全绿（badger 路径行为不变）。
+3. **[已完成]** **rdf 迁移** + rdf 测试全绿。
+4. **[已完成]** **memkv 引擎** 实现（`pkg/store/memkv.go` + `store.NewMemKV()`）+ 同构夹具测试（KV 契约、graph、rdf 各在 badger 与 memkv 上跑）。
+5. **[已完成]** **backup 协议无关化**（`writeKVSnapshot`/`readKVSnapshot`）+ 跨引擎往返测试（`TestCrossEngineSnapshot`）。
+6. **[已完成]** **`WithKVBackend` 接线**到 `gracedb.Open`；新增端到端 `TestDB_OnMemKVEndToEnd`（vector+memory+graph+rdf 全栈跑在 memkv 上）；全仓回归绿。
+7. **[已完成]** **文档更新**：README / CLAUDE.md 标注"可替换存储后端 + badger 默认 + memkv 验证"；备份格式变更说明。
 
 每步独立 commit，双语 message，TDD（先写坏测试或同构夹具，再绿）。
 
