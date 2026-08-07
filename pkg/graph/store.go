@@ -5,28 +5,28 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
+	"github.com/dshmyz/gracedb/pkg/store"
 	"github.com/google/uuid"
 )
 
 const (
-	nodePrefix       = "graph:node:"
-	edgePrefix       = "graph:edge:"
-	edgeFromPrefix   = "graph:edge:from:"
-	edgeToPrefix     = "graph:edge:to:"
-	edgeTypePrefix   = "graph:edge:type:"
-	nodeTypePrefix   = "graph:node:type:"
+	nodePrefix     = "graph:node:"
+	edgePrefix     = "graph:edge:"
+	edgeFromPrefix = "graph:edge:from:"
+	edgeToPrefix   = "graph:edge:to:"
+	edgeTypePrefix = "graph:edge:type:"
+	nodeTypePrefix = "graph:node:type:"
 )
 
-// GraphStore is a Badger-backed property graph store.
+// GraphStore is a property graph store backed by a KVBackend.
 type GraphStore struct {
-	db *badger.DB
+	kv store.KVBackend
 	mu sync.RWMutex
 }
 
-// NewGraphStore creates a new graph store.
-func NewGraphStore(db *badger.DB) *GraphStore {
-	return &GraphStore{db: db}
+// NewGraphStore creates a new graph store over a KVBackend.
+func NewGraphStore(kv store.KVBackend) *GraphStore {
+	return &GraphStore{kv: kv}
 }
 
 // UpsertNode inserts or updates a node.
@@ -41,20 +41,20 @@ func (g *GraphStore) UpsertNode(node *GraphNode) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	return g.db.Update(func(txn *badger.Txn) error {
+	return g.kv.Update(func(tx store.KVTxn) error {
 		data, err := node.Marshal()
 		if err != nil {
 			return err
 		}
 		key := []byte(nodePrefix + node.ID)
-		if err := txn.Set(key, data); err != nil {
+		if err := tx.Set(key, data); err != nil {
 			return err
 		}
 
 		// Index by type.
 		if node.Type != "" {
 			typeKey := []byte(fmt.Sprintf("%s%s:%s", nodeTypePrefix, node.Type, node.ID))
-			_ = txn.Set(typeKey, nil)
+			_ = tx.Set(typeKey, nil)
 		}
 		return nil
 	})
@@ -63,15 +63,13 @@ func (g *GraphStore) UpsertNode(node *GraphNode) error {
 // GetNode fetches a node by ID.
 func (g *GraphStore) GetNode(id string) (*GraphNode, error) {
 	var node *GraphNode
-	err := g.db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(nodePrefix + id))
+	err := g.kv.View(func(tx store.KVTxn) error {
+		val, err := tx.Get([]byte(nodePrefix + id))
 		if err != nil {
 			return err
 		}
-		return item.Value(func(val []byte) error {
-			node, err = UnmarshalNode(val)
-			return err
-		})
+		node, err = UnmarshalNode(val)
+		return err
 	})
 	return node, err
 }
@@ -81,9 +79,9 @@ func (g *GraphStore) DeleteNode(id string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	return g.db.Update(func(txn *badger.Txn) error {
+	return g.kv.Update(func(tx store.KVTxn) error {
 		// Delete node.
-		if err := txn.Delete([]byte(nodePrefix + id)); err != nil && err != badger.ErrKeyNotFound {
+		if err := tx.Delete([]byte(nodePrefix + id)); err != nil {
 			return err
 		}
 
@@ -92,23 +90,23 @@ func (g *GraphStore) DeleteNode(id string) error {
 
 		// Delete outgoing edge indexes and collect edge IDs.
 		fromPrefix := fmt.Sprintf("%s%s:", edgeFromPrefix, id)
-		eIDs, err := scanIndexKeys(txn, fromPrefix)
+		eIDs, err := scanIndexKeys(tx, fromPrefix)
 		if err != nil {
 			return err
 		}
 		edgeIDs = append(edgeIDs, eIDs...)
-		if err := deleteEdgesByPrefix(txn, fromPrefix); err != nil {
+		if err := deleteEdgesByPrefix(tx, fromPrefix); err != nil {
 			return err
 		}
 
 		// Delete incoming edge indexes and collect edge IDs.
 		toPrefix := fmt.Sprintf("%s%s:", edgeToPrefix, id)
-		eIDs, err = scanIndexKeys(txn, toPrefix)
+		eIDs, err = scanIndexKeys(tx, toPrefix)
 		if err != nil {
 			return err
 		}
 		edgeIDs = append(edgeIDs, eIDs...)
-		if err := deleteEdgesByPrefix(txn, toPrefix); err != nil {
+		if err := deleteEdgesByPrefix(tx, toPrefix); err != nil {
 			return err
 		}
 
@@ -122,10 +120,10 @@ func (g *GraphStore) DeleteNode(id string) error {
 			// Load the type before deleting the main entry so the type-index
 			// key can be computed.
 			var eType string
-			if edge, err := g.loadEdge(txn, eID); err == nil {
+			if edge, err := g.loadEdge(tx, eID); err == nil {
 				eType = edge.Type
 			}
-			if err := txn.Delete([]byte(edgePrefix + eID)); err != nil && err != badger.ErrKeyNotFound {
+			if err := tx.Delete([]byte(edgePrefix + eID)); err != nil {
 				return err
 			}
 			// Clean up the edge-type index so it does not leak orphaned
@@ -133,7 +131,7 @@ func (g *GraphStore) DeleteNode(id string) error {
 			// must too).
 			if eType != "" {
 				typeKey := []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, eType, eID))
-				if err := txn.Delete(typeKey); err != nil && err != badger.ErrKeyNotFound {
+				if err := tx.Delete(typeKey); err != nil {
 					return err
 				}
 			}
@@ -154,30 +152,30 @@ func (g *GraphStore) UpsertEdge(edge *GraphEdge) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	return g.db.Update(func(txn *badger.Txn) error {
+	return g.kv.Update(func(tx store.KVTxn) error {
 		data, err := edge.Marshal()
 		if err != nil {
 			return err
 		}
 
 		// Main edge entry.
-		if err := txn.Set([]byte(edgePrefix+edge.ID), data); err != nil {
+		if err := tx.Set([]byte(edgePrefix+edge.ID), data); err != nil {
 			return err
 		}
 		// From -> To index.
 		fromKey := []byte(fmt.Sprintf("%s%s:%s:%s", edgeFromPrefix, edge.FromNodeID, edge.Type, edge.ID))
-		if err := txn.Set(fromKey, []byte(edge.ID)); err != nil {
+		if err := tx.Set(fromKey, []byte(edge.ID)); err != nil {
 			return err
 		}
 		// To -> From index.
 		toKey := []byte(fmt.Sprintf("%s%s:%s:%s", edgeToPrefix, edge.ToNodeID, edge.Type, edge.ID))
-		if err := txn.Set(toKey, []byte(edge.ID)); err != nil {
+		if err := tx.Set(toKey, []byte(edge.ID)); err != nil {
 			return err
 		}
 		// Type index.
 		if edge.Type != "" {
 			typeKey := []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, edge.Type, edge.ID))
-			_ = txn.Set(typeKey, []byte(edge.ID))
+			_ = tx.Set(typeKey, []byte(edge.ID))
 		}
 		return nil
 	})
@@ -186,15 +184,13 @@ func (g *GraphStore) UpsertEdge(edge *GraphEdge) error {
 // GetEdge fetches an edge by ID.
 func (g *GraphStore) GetEdge(id string) (*GraphEdge, error) {
 	var edge *GraphEdge
-	err := g.db.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(edgePrefix + id))
+	err := g.kv.View(func(tx store.KVTxn) error {
+		val, err := tx.Get([]byte(edgePrefix + id))
 		if err != nil {
 			return err
 		}
-		return item.Value(func(val []byte) error {
-			edge, err = UnmarshalEdge(val)
-			return err
-		})
+		edge, err = UnmarshalEdge(val)
+		return err
 	})
 	return edge, err
 }
@@ -204,10 +200,10 @@ func (g *GraphStore) DeleteEdge(id string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	return g.db.Update(func(txn *badger.Txn) error {
-		edge, err := g.loadEdge(txn, id)
+	return g.kv.Update(func(tx store.KVTxn) error {
+		edge, err := g.loadEdge(tx, id)
 		if err != nil {
-			if err == badger.ErrKeyNotFound {
+			if err == store.ErrKVNotFound {
 				return nil
 			}
 			return err
@@ -223,7 +219,7 @@ func (g *GraphStore) DeleteEdge(id string) error {
 			keys = append(keys, []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, edge.Type, id)))
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
+			if err := tx.Delete(k); err != nil {
 				return err
 			}
 		}
@@ -241,14 +237,14 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 	// or incoming (to) index. This determines which endpoint is the neighbor,
 	// and is required to resolve the correct neighbor for Direction "both".
 	type edgeHit struct {
-		id         string
-		outgoing   bool // true: edge.FromNodeID == nodeID; false: edge.ToNodeID == nodeID
+		id       string
+		outgoing bool // true: edge.FromNodeID == nodeID; false: edge.ToNodeID == nodeID
 	}
 	var hits []edgeHit
-	err := g.db.View(func(txn *badger.Txn) error {
+	err := g.kv.View(func(tx store.KVTxn) error {
 		if opts.Direction == "out" || opts.Direction == "both" {
 			prefix := fmt.Sprintf("%s%s:", edgeFromPrefix, nodeID)
-			eIDs, err := g.scanEdgePrefix(txn, prefix, opts)
+			eIDs, err := g.scanEdgePrefix(tx, prefix, opts)
 			if err != nil {
 				return err
 			}
@@ -258,7 +254,7 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 		}
 		if opts.Direction == "in" || opts.Direction == "both" {
 			prefix := fmt.Sprintf("%s%s:", edgeToPrefix, nodeID)
-			eIDs, err := g.scanEdgePrefix(txn, prefix, opts)
+			eIDs, err := g.scanEdgePrefix(tx, prefix, opts)
 			if err != nil {
 				return err
 			}
@@ -311,24 +307,17 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 	return nodes, edges, nil
 }
 
-func (g *GraphStore) scanEdgePrefix(txn *badger.Txn, prefix string, opts NeighborOptions) ([]string, error) {
-	opts2 := badger.DefaultIteratorOptions
-	opts2.Prefix = []byte(prefix)
-	it := txn.NewIterator(opts2)
+func (g *GraphStore) scanEdgePrefix(tx store.KVTxn, prefix string, opts NeighborOptions) ([]string, error) {
+	it := tx.NewIterator([]byte(prefix))
 	defer it.Close()
 
 	var edgeIDs []string
-	for it.Rewind(); it.Valid(); it.Next() {
-		item := it.Item()
-		var eID string
-		item.Value(func(val []byte) error {
-			eID = string(val)
-			return nil
-		})
+	for ; it.Valid(); it.Next() {
+		eID := string(it.Value())
 
 		// Load edge to filter by type.
 		if len(opts.EdgeTypes) > 0 {
-			edge, err := g.loadEdge(txn, eID)
+			edge, err := g.loadEdge(tx, eID)
 			if err != nil {
 				continue
 			}
@@ -341,32 +330,21 @@ func (g *GraphStore) scanEdgePrefix(txn *badger.Txn, prefix string, opts Neighbo
 	return edgeIDs, nil
 }
 
-func (g *GraphStore) loadEdge(txn *badger.Txn, id string) (*GraphEdge, error) {
-	item, err := txn.Get([]byte(edgePrefix + id))
+func (g *GraphStore) loadEdge(tx store.KVTxn, id string) (*GraphEdge, error) {
+	val, err := tx.Get([]byte(edgePrefix + id))
 	if err != nil {
 		return nil, err
 	}
-	var edge *GraphEdge
-	err = item.Value(func(val []byte) error {
-		edge, err = UnmarshalEdge(val)
-		return err
-	})
-	return edge, err
+	return UnmarshalEdge(val)
 }
 
-func scanIndexKeys(txn *badger.Txn, prefix string) ([]string, error) {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(prefix)
-	it := txn.NewIterator(opts)
+func scanIndexKeys(tx store.KVTxn, prefix string) ([]string, error) {
+	it := tx.NewIterator([]byte(prefix))
 	defer it.Close()
 
 	var ids []string
-	for it.Rewind(); it.Valid(); it.Next() {
-		var val string
-		it.Item().Value(func(v []byte) error {
-			val = string(v)
-			return nil
-		})
+	for ; it.Valid(); it.Next() {
+		val := string(it.Value())
 		if val != "" {
 			ids = append(ids, val)
 		}
@@ -374,16 +352,18 @@ func scanIndexKeys(txn *badger.Txn, prefix string) ([]string, error) {
 	return ids, nil
 }
 
-func deleteEdgesByPrefix(txn *badger.Txn, prefix string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(prefix)
-	it := txn.NewIterator(opts)
+func deleteEdgesByPrefix(tx store.KVTxn, prefix string) error {
+	it := tx.NewIterator([]byte(prefix))
 	defer it.Close()
 
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := make([]byte, len(it.Item().Key()))
-		copy(key, it.Item().Key())
-		if err := txn.Delete(key); err != nil {
+	// Collect keys then delete after the loop: backends (include badger) do not
+	// allow deleting while iterating the same iterator.
+	var keys [][]byte
+	for ; it.Valid(); it.Next() {
+		keys = append(keys, it.Key())
+	}
+	for _, key := range keys {
+		if err := tx.Delete(key); err != nil {
 			return err
 		}
 	}

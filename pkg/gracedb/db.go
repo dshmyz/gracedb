@@ -100,7 +100,7 @@ func Open(path string, opts ...Option) (*DB, error) {
 	db := &DB{
 		store_:   s,
 		embedder: cfg.Embedder,
-		graph_:   graph.NewGraphStore(s.DB()),
+		graph_:   graph.NewGraphStore(s.KV()),
 		rdf_:     rdf.NewStore(s.DB()),
 	}
 

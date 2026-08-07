@@ -4,7 +4,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4"
+	"github.com/dshmyz/gracedb/pkg/store"
+	"github.com/dshmyz/gracedb/pkg/types"
 )
 
 func newTestGraphStore(t *testing.T) *GraphStore {
@@ -14,13 +15,14 @@ func newTestGraphStore(t *testing.T) *GraphStore {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 
-	db, err := badger.Open(badger.DefaultOptions(dir).WithInMemory(false))
+	// Open a badger-backed KVBackend via the store layer (default backend).
+	st, err := store.New(&types.Config{Path: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { st.Close() })
 
-	return NewGraphStore(db)
+	return NewGraphStore(st.KV())
 }
 
 func TestUpsertAndGetNode(t *testing.T) {
@@ -196,12 +198,11 @@ func equalStrings(a, b []string) bool {
 
 func scanTypeIndexKeys(g *GraphStore) []string {
 	var out []string
-	_ = g.db.View(func(txn *badger.Txn) error {
-		it := txn.NewIterator(badger.DefaultIteratorOptions)
+	_ = g.kv.View(func(tx store.KVTxn) error {
+		it := tx.NewIterator([]byte(edgeTypePrefix))
 		defer it.Close()
-		prefix := []byte(edgeTypePrefix)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			out = append(out, string(it.Item().Key()))
+		for ; it.Valid(); it.Next() {
+			out = append(out, string(it.Key()))
 		}
 		return nil
 	})
