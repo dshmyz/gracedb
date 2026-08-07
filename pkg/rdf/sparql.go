@@ -10,7 +10,8 @@ import (
 
 // solutionModifiers carries the post-query solution modifiers we support on a
 // simplified subset: FILTER (comparison on one projected variable), ORDER BY
-// (one variable, ASC/DESC), OFFSET and LIMIT. Their zero values mean "not
+// (one variable, ASC/DESC), GROUP BY (one or more variables), aggregation
+// expressions projected via AS, OFFSET and LIMIT. Zero values mean "not
 // present".
 type solutionModifiers struct {
 	FilterVar string // variable being filtered, e.g. "?n"
@@ -20,8 +21,18 @@ type solutionModifiers struct {
 	OrderVar  string // variable to order by, e.g. "?n" ("" = no ORDER BY)
 	OrderDesc bool
 
+	GroupVars  []string        // GROUP BY ?a ?b (normalized, with leading '?')
+	Aggregates []aggregateExpr // projected aggregation expressions (SELECT (fn(?) AS ?alias))
+
 	Offset int // >0 = skip this many leading rows
 	Limit  int // >0 = apply LIMIT
+}
+
+// aggregateExpr is one `(fn(arg) AS ?alias)` aggregation projected in SELECT.
+type aggregateExpr struct {
+	fn    string // COUNT | SUM | MIN | MAX | AVG | GROUP_CONCAT | SAMPLE
+	varOr string // input variable "?o", or "*" (COUNT only)
+	asVar string // alias without the leading '?', e.g. "c"
 }
 
 // whereGroup is one alternation branch of the WHERE clause: a conjunctive run of
@@ -44,22 +55,17 @@ func parseSimplifiedSPARQL(query string) ([]whereGroup, []string, solutionModifi
 	upper := strings.ToUpper(query)
 
 	var vars []string
+	var mods solutionModifiers
 
 	if strings.HasPrefix(upper, "SELECT") {
-		// Extract variables from SELECT.
+		// Extract variables (and any aggregation expressions) from SELECT.
 		whereIdx := strings.Index(query, "WHERE")
 		if whereIdx < 0 {
 			whereIdx = strings.Index(query, "{")
 		}
 		if whereIdx >= 0 {
 			selectPart := strings.TrimSpace(query[7:whereIdx])
-			for _, v := range strings.Fields(selectPart) {
-				if strings.HasPrefix(v, "?") || strings.HasPrefix(v, "$") {
-					// Normalize both '$' and '?' to '?' so the projection key
-					// matches the variable names used in the WHERE clause.
-					vars = append(vars, "?"+v[1:])
-				}
-			}
+			vars, mods.Aggregates = parseSelectProjections(selectPart)
 		}
 	} else if strings.HasPrefix(upper, "ASK") {
 		// ASK has no variables to project.
@@ -74,10 +80,12 @@ func parseSimplifiedSPARQL(query string) ([]whereGroup, []string, solutionModifi
 	// Solution modifiers can appear after the closing brace (ORDER BY/LIMIT).
 	// Find the matching close by scanning for the FIRST '}' that follows ANY
 	// FILTER(...) group, so quoted/grouped braces inside FILTER don't confuse it.
-	mods, bodyEnd, err := parseTailModifiers(query)
+	tailMods, bodyEnd, err := parseTailModifiers(query)
 	if err != nil {
 		return nil, vars, solutionModifiers{}, err
 	}
+	tailMods.Aggregates = mods.Aggregates
+	mods = tailMods
 	whereClause := query[whereStart+1 : bodyEnd]
 
 	// Pull the FILTER(...) predicate out of the WHERE body, then split any
@@ -382,12 +390,125 @@ type filterExpr struct {
 	Val *Term  // literal/IRI term the variable is compared against
 }
 
+// parseSelectProjections scans the SELECT projection list, extracting bare
+// variables into vars and `(fn(arg) AS ?alias)` aggregation expressions into
+// aggs. Aggregation aliases are also appended to vars so they are projected,
+// with the leading '?' prefix (the aggregate assembles the value under that key).
+func parseSelectProjections(selectPart string) (vars []string, aggs []aggregateExpr) {
+	selectPart = strings.TrimSpace(selectPart)
+	i := 0
+	for i < len(selectPart) {
+		c := selectPart[i]
+		switch {
+		case c == '(':
+			// Parse an aggregation expression group: (FN(arg) AS ?alias).
+			close := findCloseBrace(selectPart, i)
+			if close < 0 {
+				return vars, aggs // malformed; bail out, caller sees no group
+			}
+			inner := selectPart[i+1 : close]
+			ag, ok := parseAggregateExpr(inner)
+			if ok {
+				aggs = append(aggs, ag)
+				vars = append(vars, "?"+ag.asVar)
+			}
+			i = close + 1
+		case c == '?' || c == '$':
+			// A bare variable token.
+			j := i + 1
+			for j < len(selectPart) && isVarChar(selectPart[j]) {
+				j++
+			}
+			vars = append(vars, "?"+selectPart[i+1:j])
+			i = j
+		default:
+			// Skip whitespace and other punctuation.
+			i++
+		}
+	}
+	return vars, aggs
+}
+
+// isVarChar reports whether r is a valid SPARQL variable name character.
+func isVarChar(r byte) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_'
+}
+
+// parseAggregateExpr parses the inner content of an aggregation projection,
+// e.g. `COUNT(?o) AS ?c` or `COUNT(*) AS ?t`, into an aggregateExpr. Returns ok
+// false when the shape does not match a supported aggregation.
+func parseAggregateExpr(inner string) (aggregateExpr, bool) {
+	// Split at the case-insensitive " AS " separator.
+	up := strings.ToUpper(inner)
+	asIdx := strings.Index(up, " AS ")
+	if asIdx < 0 {
+		return aggregateExpr{}, false
+	}
+	expr := strings.TrimSpace(inner[:asIdx])
+	alias := strings.TrimSpace(inner[asIdx+4:])
+	if !isVar(alias) {
+		return aggregateExpr{}, false
+	}
+
+	// expr = FN(arg). Find the open paren for the function call.
+	open := strings.Index(expr, "(")
+	close := strings.LastIndex(expr, ")")
+	if open < 0 || close < 0 || close != len(expr)-1 {
+		return aggregateExpr{}, false
+	}
+	fn := strings.ToUpper(strings.TrimSpace(expr[:open]))
+	arg := strings.TrimSpace(expr[open+1 : close])
+
+	switch fn {
+	case "COUNT", "SUM", "MIN", "MAX", "AVG", "GROUP_CONCAT", "SAMPLE":
+	default:
+		return aggregateExpr{}, false
+	}
+	if arg == "*" {
+		if fn != "COUNT" {
+			return aggregateExpr{}, false // only COUNT(*) is meaningful
+		}
+		return aggregateExpr{fn: fn, varOr: "*", asVar: alias[1:]}, true
+	}
+	if !isVar(arg) {
+		return aggregateExpr{}, false
+	}
+	return aggregateExpr{fn: fn, varOr: normalizeVar(arg), asVar: alias[1:]}, true
+}
+
 // tailModifiers are parsed from the text that trails the WHERE block.
 var (
 	orderByRe = regexp.MustCompile(`(?i)ORDER\s+BY\s+(DESC\s*\(\s*)?(\?|\$)([A-Za-z0-9_]+)\s*\)?`)
 	offsetRe  = regexp.MustCompile(`(?i)OFFSET\s+(\d+)`)
 	limitRe   = regexp.MustCompile(`(?i)LIMIT\s+(\d+)`)
 )
+
+// splitGroupBy parses a `GROUP BY <var>[,<var>...]` clause from the modifier
+// tail, returning the normalized variable names.
+func splitGroupBy(tail string) []string {
+	up := strings.ToUpper(tail)
+	idx := strings.Index(up, "GROUP BY")
+	if idx < 0 {
+		return nil
+	}
+	rest := tail[idx+len("GROUP BY"):]
+	// Stop at the next solution modifier keyword.
+	end := len(rest)
+	for _, kw := range []string{" HAVING ", " ORDER ", " OFFSET ", " LIMIT "} {
+		if k := strings.Index(strings.ToUpper(rest), kw); k >= 0 && k < end {
+			end = k
+		}
+	}
+	rest = rest[:end]
+	var vars []string
+	for _, f := range strings.Fields(rest) {
+		f = strings.TrimSuffix(f, ",")
+		if isVar(f) {
+			vars = append(vars, normalizeVar(f))
+		}
+	}
+	return vars
+}
 
 // findCloseBrace returns the index of the matching closing brace/paren for the
 // opening bracket at open, skipping brackets inside quoted strings and
@@ -449,6 +570,8 @@ func parseTailModifiers(query string) (solutionModifiers, int, error) {
 		mods.OrderVar = "?" + m[3]
 		mods.OrderDesc = m[1] != ""
 	}
+
+	mods.GroupVars = splitGroupBy(tail)
 
 	return mods, close, nil
 }

@@ -248,6 +248,13 @@ func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
 		bindings = mergeBindings(bindings, groupResult)
 	}
 
+	// GROUP BY + aggregation happens before solution-modifier filtering: the
+	// aggregate bindings must exist before FILTER/ORDER BY/OFFSET/LIMIT apply.
+	bindings, err = s.execGrouped(bindings, variables, mods)
+	if err != nil {
+		return nil, err
+	}
+
 	// Project only requested variables.
 	if len(variables) > 0 {
 		for i, b := range bindings {
@@ -417,6 +424,189 @@ func (s *Store) evalPatternGroup(patterns []TriplePattern) ([]map[string]Term, e
 	}
 
 	return bindings, nil
+}
+
+// execGrouped applies GROUP BY aggregation to a full result set. When there are
+// aggregation expressions, each group collapses to a single binding holding its
+// group-key variable values plus one value per aggregate alias. With no
+// GROUP BY, the whole set is a single implicit group. When there is a GROUP BY
+// but no aggregates, bindings are deduplicated by group key. The caller then
+// projects only the requested variables.
+func (s *Store) execGrouped(bindings []map[string]Term, variables []string, mods solutionModifiers) ([]map[string]Term, error) {
+	if len(mods.Aggregates) == 0 && len(mods.GroupVars) == 0 {
+		return bindings, nil
+	}
+
+	// Constraint: every GROUP BY variable must be projected (appear either as a
+	// bare select var or an aggregate alias). Otherwise the result would expose
+	// an unprojected grouping column.
+	for _, gv := range mods.GroupVars {
+		found := false
+		for _, v := range variables {
+			if v == gv {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("SPARQL: GROUP BY variable %s must appear in SELECT", gv)
+		}
+	}
+
+	groups := map[string][]map[string]Term{}
+	order := []string{}
+	for _, b := range bindings {
+		key := groupKey(b, mods.GroupVars)
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], b)
+	}
+
+	out := make([]map[string]Term, 0, len(order))
+	for _, key := range order {
+		members := groups[key]
+		row := map[string]Term{}
+		// Group-key variables take their value from the first member's binding.
+		for _, gv := range mods.GroupVars {
+			if t, ok := members[0][gv]; ok {
+				row[gv] = t
+			}
+		}
+		// Aggregate aliases.
+		for _, ag := range mods.Aggregates {
+			row["?"+ag.asVar] = evalAggregate(members, ag)
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// groupKey renders a stable key for a binding across the given GROUP BY vars.
+// With no vars, every binding shares the empty key (single implicit group).
+func groupKey(b map[string]Term, groupVars []string) string {
+	var sb strings.Builder
+	for _, gv := range groupVars {
+		if t, ok := b[gv]; ok {
+			sb.WriteString(t.Kind)
+			sb.WriteByte('|')
+			sb.WriteString(t.Value)
+		}
+		sb.WriteByte(0)
+	}
+	return sb.String()
+}
+
+// evalAggregate computes one aggregate expression over a group's members.
+func evalAggregate(members []map[string]Term, ag aggregateExpr) Term {
+	switch ag.fn {
+	case "COUNT":
+		return countAgg(members, ag.varOr)
+	case "SUM":
+		return numericFold(members, ag.varOr, false)
+	case "AVG":
+		return numericFold(members, ag.varOr, true)
+	case "MIN":
+		return extremum(members, ag.varOr, false)
+	case "MAX":
+		return extremum(members, ag.varOr, true)
+	case "GROUP_CONCAT":
+		return groupConcat(members, ag.varOr)
+	case "SAMPLE":
+		return sample(members, ag.varOr)
+	}
+	return Term{}
+}
+
+// countAgg counts group members: COUNT(*) counts every row; COUNT(?v) counts
+// only rows where the variable is bound.
+func countAgg(members []map[string]Term, varOr string) Term {
+	if varOr == "*" {
+		return NewTypedLiteral(strconv.Itoa(len(members)), "")
+	}
+	n := 0
+	for _, b := range members {
+		if _, ok := b[varOr]; ok {
+			n++
+		}
+	}
+	return NewTypedLiteral(strconv.Itoa(n), "")
+}
+
+// numericFold sums (avg=false) or averages (avg=true) the bound numeric values
+// in a group, skipping non-numeric values silently.
+func numericFold(members []map[string]Term, varOr string, avg bool) Term {
+	var sum float64
+	n := 0
+	for _, b := range members {
+		t, ok := b[varOr]
+		if !ok {
+			continue
+		}
+		if f, ok := parseFloat(t.Value); ok {
+			sum += f
+			n++
+		}
+	}
+	if avg {
+		if n == 0 {
+			return NewLiteral("0")
+		}
+		return NewLiteral(formatFloat(sum / float64(n)))
+	}
+	return NewLiteral(formatFloat(sum))
+}
+
+// extremum returns the min (max=false) or max (max=true) bound value in a
+// group, using the same term ordering as compareTerms.
+func extremum(members []map[string]Term, varOr string, max bool) Term {
+	var best *Term
+	for _, b := range members {
+		t, ok := b[varOr]
+		if !ok {
+			continue
+		}
+		if best == nil {
+			cp := t
+			best = &cp
+			continue
+		}
+		cmp := compareTerms(t, *best)
+		if max && cmp > 0 || !max && cmp < 0 {
+			cp := t
+			best = &cp
+		}
+	}
+	if best == nil {
+		return Term{}
+	}
+	return *best
+}
+
+// groupConcat joins the bound values in a group with a space separator.
+func groupConcat(members []map[string]Term, varOr string) Term {
+	var parts []string
+	for _, b := range members {
+		if t, ok := b[varOr]; ok {
+			parts = append(parts, t.Value)
+		}
+	}
+	return NewLiteral(strings.Join(parts, " "))
+}
+
+// sample returns the first member's bound value.
+func sample(members []map[string]Term, varOr string) Term {
+	for _, b := range members {
+		if t, ok := b[varOr]; ok {
+			return t
+		}
+	}
+	return Term{}
+}
+
+// formatFloat renders a float compactly, avoiding trailing ".000000".
+func formatFloat(f float64) string {
+	return strconv.FormatFloat(f, 'f', -1, 64)
 }
 
 // mergeBindings appends the bindings in add into acc, dropping full duplicates
