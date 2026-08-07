@@ -7,9 +7,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/dgraph-io/badger/v4"
-	"github.com/go-ego/gse"
 	"github.com/dshmyz/gracedb/pkg/types"
+	"github.com/go-ego/gse"
 )
 
 const ftsPrefix = "fts:"
@@ -173,14 +172,14 @@ func tokenizeGSE(content string) []string {
 // IndexFTS writes inverted index entries for an embedding's content.
 // Stores token count as value for BM25 TF scoring.
 func (s *BadgerStore) IndexFTS(collectionID, embID, content string) error {
-	return s.Update(func(txn *badger.Txn) error {
-		return indexFTSTxn(txn, collectionID, embID, content)
+	return s.Update(func(tx KVTxn) error {
+		return indexFTSTxn(tx, collectionID, embID, content)
 	})
 }
 
 // indexFTSTxn writes the inverted index for one embedding inside an existing
 // transaction. It is shared by IndexFTS and RebuildFTSIndex.
-func indexFTSTxn(txn *badger.Txn, collectionID, embID, content string) error {
+func indexFTSTxn(tx KVTxn, collectionID, embID, content string) error {
 	// Count from raw gse output before deduplication, then expand synonyms.
 	rawCounts := countRawTokens(content)
 
@@ -198,7 +197,7 @@ func indexFTSTxn(txn *badger.Txn, collectionID, embID, content string) error {
 		if count > 255 {
 			count = 255
 		}
-		if err := txn.Set(key, []byte{byte(count)}); err != nil {
+		if err := tx.Set(key, []byte{byte(count)}); err != nil {
 			return err
 		}
 	}
@@ -214,25 +213,22 @@ func (s *BadgerStore) RebuildFTSIndex(collectionName string) error {
 	if err != nil {
 		return err
 	}
-	return s.Update(func(txn *badger.Txn) error {
-		if err := deleteCollectionFTSTxn(txn, coll.ID); err != nil {
+	return s.Update(func(tx KVTxn) error {
+		if err := deleteCollectionFTSTxn(tx, coll.ID); err != nil {
 			return err
 		}
-		return reindexCollectionFTSTxn(txn, coll.ID)
+		return reindexCollectionFTSTxn(tx, coll.ID)
 	})
 }
 
 // deleteCollectionFTSTxn removes every fts: key belonging to a collection.
-func deleteCollectionFTSTxn(txn *badger.Txn, collectionID string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(ftsPrefix)
-	it := txn.NewIterator(opts)
+func deleteCollectionFTSTxn(tx KVTxn, collectionID string) error {
+	it := tx.NewIterator([]byte(ftsPrefix))
 	defer it.Close()
-
 	var keys [][]byte
 	marker := ":" + collectionID + ":"
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		if strings.Contains(string(key), marker) {
 			c := make([]byte, len(key))
 			copy(c, key)
@@ -240,36 +236,25 @@ func deleteCollectionFTSTxn(txn *badger.Txn, collectionID string) error {
 		}
 	}
 	for _, k := range keys {
-		if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
+		tx.Delete(k)
 	}
 	return nil
 }
 
 // reindexCollectionFTSTxn re-builds fts entries for every embedding in a
 // collection from its stored content.
-func reindexCollectionFTSTxn(txn *badger.Txn, collectionID string) error {
+func reindexCollectionFTSTxn(tx KVTxn, collectionID string) error {
 	prefix := []byte(fmt.Sprintf("%s%s:", embContPrefix, collectionID))
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	it := txn.NewIterator(opts)
+	it := tx.NewIterator(prefix)
 	defer it.Close()
-
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		embID := string(key[len(prefix):])
-		var content string
-		if err := it.Item().Value(func(val []byte) error {
-			content = string(cloneBytes(val))
-			return nil
-		}); err != nil {
-			return err
-		}
+		content := string(it.Value())
 		if content == "" {
 			continue
 		}
-		if err := indexFTSTxn(txn, collectionID, embID, content); err != nil {
+		if err := indexFTSTxn(tx, collectionID, embID, content); err != nil {
 			return err
 		}
 	}
@@ -294,16 +279,13 @@ func countRawTokens(content string) map[string]int {
 
 // UnindexFTS removes all FTS entries for an embedding.
 func (s *BadgerStore) UnindexFTS(collectionID, embID string) error {
-	return s.Update(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(ftsPrefix)
-		it := txn.NewIterator(opts)
+	return s.Update(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(ftsPrefix))
 		defer it.Close()
-
 		suffix := ":" + collectionID + ":" + embID
 		var toDelete [][]byte
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			if strings.HasSuffix(string(key), suffix) {
 				k := make([]byte, len(key))
 				copy(k, key)
@@ -311,9 +293,7 @@ func (s *BadgerStore) UnindexFTS(collectionID, embID string) error {
 			}
 		}
 		for _, k := range toDelete {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 		return nil
 	})
@@ -407,16 +387,13 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 		}
 
 		for _, st := range searchTerms {
-			err := s.View(func(txn *badger.Txn) error {
+			err := s.View(func(tx KVTxn) error {
 				if isPrefix {
-					opts2 := badger.DefaultIteratorOptions
-					opts2.Prefix = []byte(ftsPrefix)
-					it := txn.NewIterator(opts2)
+					it := tx.NewIterator([]byte(ftsPrefix))
 					defer it.Close()
-
 					collectionMarker := ":" + collectionID + ":"
-					for it.Rewind(); it.Valid(); it.Next() {
-						key := it.Item().Key()
+					for ; it.Valid(); it.Next() {
+						key := it.Key()
 						keyStr := string(key)
 						if !strings.HasPrefix(keyStr, ftsPrefix) {
 							continue
@@ -431,35 +408,28 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 							continue
 						}
 						embID := rest[idx+len(collectionMarker):]
-						it.Item().Value(func(val []byte) error {
-							if len(val) > 0 {
-								docScores[embID] += float64(val[0])
-							} else {
-								docScores[embID]++
-							}
-							return nil
-						})
+						val := it.Value()
+						if len(val) > 0 {
+							docScores[embID] += float64(val[0])
+						} else {
+							docScores[embID]++
+						}
 					}
 				} else {
 					prefix := []byte(ftsPrefix + st + ":" + collectionID + ":")
-					opts2 := badger.DefaultIteratorOptions
-					opts2.Prefix = prefix
-					it := txn.NewIterator(opts2)
+					it := tx.NewIterator(prefix)
 					defer it.Close()
-
 					suffix := len(prefix)
-					for it.Rewind(); it.Valid(); it.Next() {
-						key := it.Item().Key()
+					for ; it.Valid(); it.Next() {
+						key := it.Key()
 						embID := string(key[suffix:])
 						// Read stored TF count from value.
-						it.Item().Value(func(val []byte) error {
-							if len(val) > 0 {
-								docScores[embID] += float64(val[0])
-							} else {
-								docScores[embID]++
-							}
-							return nil
-						})
+						val := it.Value()
+						if len(val) > 0 {
+							docScores[embID] += float64(val[0])
+						} else {
+							docScores[embID]++
+						}
 					}
 				}
 				return nil
@@ -592,24 +562,19 @@ func adjacentTokens(docContent string, phrase []string) bool {
 func (s *BadgerStore) getDocScoresForTerm(collectionID, term string) (map[string]float64, error) {
 	scores := make(map[string]float64)
 	prefix := []byte(ftsPrefix + term + ":" + collectionID + ":")
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
 		suffix := len(prefix)
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			embID := string(key[suffix:])
-			it.Item().Value(func(val []byte) error {
-				if len(val) > 0 {
-					scores[embID] += float64(val[0])
-				} else {
-					scores[embID]++
-				}
-				return nil
-			})
+			val := it.Value()
+			if len(val) > 0 {
+				scores[embID] += float64(val[0])
+			} else {
+				scores[embID]++
+			}
 		}
 		return nil
 	})
@@ -620,14 +585,11 @@ func (s *BadgerStore) getDocScoresForTerm(collectionID, term string) (map[string
 func (s *BadgerStore) collectTerms(collectionID string) []string {
 	terms := make(map[string]bool)
 	collectionMarker := ":" + collectionID + ":"
-	s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(ftsPrefix)
-		it := txn.NewIterator(opts)
+	s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(ftsPrefix))
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			keyStr := string(key)
 			if !strings.HasPrefix(keyStr, ftsPrefix) {
 				continue

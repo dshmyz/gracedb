@@ -6,12 +6,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
 const (
-	knowPrefix    = "know:"
+	knowPrefix      = "know:"
 	knowChunkPrefix = "know:chunk:"
 )
 
@@ -46,7 +45,7 @@ func (s *BadgerStore) SaveKnowledge(collectionName, knowledgeID, title, content 
 	var chunkIDs []string
 	now := time.Now()
 
-	err = s.Update(func(txn *badger.Txn) error {
+	err = s.Update(func(tx KVTxn) error {
 		// Save knowledge record.
 		record := &types.KnowledgeRecord{
 			ID:         knowledgeID,
@@ -69,7 +68,7 @@ func (s *BadgerStore) SaveKnowledge(collectionName, knowledgeID, title, content 
 		if err != nil {
 			return err
 		}
-		if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID)), recordData); err != nil {
+		if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID)), recordData); err != nil {
 			return err
 		}
 
@@ -89,7 +88,7 @@ func (s *BadgerStore) SaveKnowledge(collectionName, knowledgeID, title, content 
 			if err != nil {
 				return err
 			}
-			if err := txn.Set(chunkKey, chunkData); err != nil {
+			if err := tx.Set(chunkKey, chunkData); err != nil {
 				return err
 			}
 
@@ -97,7 +96,7 @@ func (s *BadgerStore) SaveKnowledge(collectionName, knowledgeID, title, content 
 			tokens := Tokenize(chunk.Content)
 			for _, term := range tokens {
 				ftsKey := []byte(fmt.Sprintf("%s%s:%s:%s:%s", ftsPrefix, term, coll.ID, knowledgeID, chunk.ID))
-				if err := txn.Set(ftsKey, nil); err != nil {
+				if err := tx.Set(ftsKey, nil); err != nil {
 					return err
 				}
 			}
@@ -139,7 +138,7 @@ func (s *BadgerStore) GetKnowledge(collectionName, knowledgeID string) (*types.K
 	}
 
 	var record *types.KnowledgeRecord
-	err = s.View(func(txn *badger.Txn) error {
+	err = s.View(func(tx KVTxn) error {
 		record, err = s.loadKnowledgeRecordTxn(coll.ID, knowledgeID)
 		return err
 	})
@@ -196,17 +195,17 @@ func (s *BadgerStore) UpdateKnowledge(collectionName, knowledgeID string, req ty
 	var chunkIDs []string
 	now := time.Now()
 
-	err = s.Update(func(txn *badger.Txn) error {
+	err = s.Update(func(tx KVTxn) error {
 		// Delete old chunks.
 		oldChunkPrefix := []byte(fmt.Sprintf("%s%s:%s:", knowChunkPrefix, coll.ID, knowledgeID))
-		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		it := tx.NewIterator([]byte{})
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			if hasPrefix(key, oldChunkPrefix) {
 				k := make([]byte, len(key))
 				copy(k, key)
-				if err := txn.Delete(k); err != nil {
+				if err := tx.Delete(k); err != nil {
 					return err
 				}
 			}
@@ -231,7 +230,7 @@ func (s *BadgerStore) UpdateKnowledge(collectionName, knowledgeID string, req ty
 		if err != nil {
 			return err
 		}
-		if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID)), recordData); err != nil {
+		if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID)), recordData); err != nil {
 			return err
 		}
 
@@ -249,7 +248,7 @@ func (s *BadgerStore) UpdateKnowledge(collectionName, knowledgeID string, req ty
 			if err != nil {
 				return err
 			}
-			if err := txn.Set(chunkKey, chunkData); err != nil {
+			if err := tx.Set(chunkKey, chunkData); err != nil {
 				return err
 			}
 
@@ -257,7 +256,7 @@ func (s *BadgerStore) UpdateKnowledge(collectionName, knowledgeID string, req ty
 			tokens := Tokenize(chunk.Content)
 			for _, term := range tokens {
 				ftsKey := []byte(fmt.Sprintf("%s%s:%s:%s:%s", ftsPrefix, term, coll.ID, knowledgeID, chunk.ID))
-				if err := txn.Set(ftsKey, nil); err != nil {
+				if err := tx.Set(ftsKey, nil); err != nil {
 					return err
 				}
 			}
@@ -297,30 +296,25 @@ func (s *BadgerStore) DeleteKnowledge(collectionName, knowledgeID string) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		// Delete knowledge record.
-		if err := txn.Delete([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID))); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
+		tx.Delete([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, coll.ID, knowledgeID)))
 
 		// Delete chunks and FTS entries.
 		prefix := []byte(fmt.Sprintf("%s%s:%s:", knowChunkPrefix, coll.ID, knowledgeID))
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			k := make([]byte, len(key))
 			copy(k, key)
-			if err := txn.Delete(k); err != nil {
+			if err := tx.Delete(k); err != nil {
 				return err
 			}
 		}
 
 		// Delete FTS entries for this knowledge.
-		return deleteFTSKnowledge(txn, coll.ID, knowledgeID)
+		return deleteFTSKnowledge(tx, coll.ID, knowledgeID)
 	})
 }
 
@@ -352,15 +346,12 @@ func (s *BadgerStore) SearchKnowledge(collectionName, query string, topK int) (*
 
 	for _, term := range tokens {
 		prefix := []byte(fmt.Sprintf("%s%s:%s:", ftsPrefix, term, coll.ID))
-		err := s.View(func(txn *badger.Txn) error {
-			opts := badger.DefaultIteratorOptions
-			opts.Prefix = prefix
-			it := txn.NewIterator(opts)
+		err := s.View(func(tx KVTxn) error {
+			it := tx.NewIterator(prefix)
 			defer it.Close()
-
 			knowledgePrefix := len(fmt.Sprintf("%s%s:", ftsPrefix, term))
-			for it.Rewind(); it.Valid(); it.Next() {
-				key := it.Item().Key()
+			for ; it.Valid(); it.Next() {
+				key := it.Key()
 				// Key: fts:{term}:{collectionID}:{knowledgeID}:{chunkID}
 				rest := string(key[knowledgePrefix:])
 				parts := strings.SplitN(rest, ":", 2)
@@ -448,32 +439,26 @@ func (s *BadgerStore) SearchKnowledge(collectionName, query string, topK int) (*
 
 func (s *BadgerStore) loadKnowledgeRecordTxn(collectionID, knowledgeID string) (*types.KnowledgeRecord, error) {
 	var record *types.KnowledgeRecord
-	err := s.View(func(txn *badger.Txn) error {
-		it, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, collectionID, knowledgeID)))
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", knowPrefix, collectionID, knowledgeID)))
 		if err != nil {
-			if err == badger.ErrKeyNotFound {
+			if err == ErrKVNotFound {
 				return types.ErrNotFound
 			}
 			return err
 		}
 
-		err = it.Value(func(val []byte) error {
-			record = &types.KnowledgeRecord{}
-			return unmarshal(cloneBytes(val), record)
-		})
-		if err != nil {
+		record = &types.KnowledgeRecord{}
+		if err := unmarshal(val, record); err != nil {
 			return err
 		}
 
 		// Load chunk IDs.
 		chunkPrefix := fmt.Sprintf("%s%s:%s:", knowChunkPrefix, collectionID, knowledgeID)
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(chunkPrefix)
-		chunkIt := txn.NewIterator(opts)
+		chunkIt := tx.NewIterator([]byte(chunkPrefix))
 		defer chunkIt.Close()
-
-		for chunkIt.Rewind(); chunkIt.Valid(); chunkIt.Next() {
-			chunkKey := chunkIt.Item().Key()
+		for ; chunkIt.Valid(); chunkIt.Next() {
+			chunkKey := chunkIt.Key()
 			chunkID := string(chunkKey[len(chunkPrefix):])
 			record.ChunkIDs = append(record.ChunkIDs, chunkID)
 		}
@@ -486,21 +471,16 @@ func (s *BadgerStore) loadKnowledgeRecordTxn(collectionID, knowledgeID string) (
 	return record, nil
 }
 
-func deleteFTSKnowledge(txn *badger.Txn, collectionID, knowledgeID string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(ftsPrefix)
-	it := txn.NewIterator(opts)
+func deleteFTSKnowledge(tx KVTxn, collectionID, knowledgeID string) error {
+	it := tx.NewIterator([]byte(ftsPrefix))
 	defer it.Close()
-
 	pattern := ":" + collectionID + ":" + knowledgeID + ":"
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		if idx := strings.Index(string(key), pattern); idx >= 0 && string(key[:idx]) >= ftsPrefix {
 			k := make([]byte, len(key))
 			copy(k, key)
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 	}
 	return nil

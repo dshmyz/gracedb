@@ -7,7 +7,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/index"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
@@ -234,16 +233,14 @@ func (s *BadgerStore) filterAndLimit(collectionID string, pairs []pair, opts typ
 // batchLoadEmbeddings loads multiple embeddings in a single DB transaction.
 func (s *BadgerStore) batchLoadEmbeddings(collectionID string, pairs []pair) (map[string]*types.Embedding, error) {
 	meta := make(map[string]*types.Embedding)
-	err := s.View(func(txn *badger.Txn) error {
+	err := s.View(func(tx KVTxn) error {
 		for _, p := range pairs {
-			item, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, collectionID, p.embID)))
+			val, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, collectionID, p.embID)))
 			if err != nil {
 				continue
 			}
 			emb := &types.Embedding{}
-			if err := item.Value(func(val []byte) error {
-				return unmarshal(cloneBytes(val), emb)
-			}); err != nil {
+			if err := unmarshal(val, emb); err != nil {
 				continue
 			}
 			meta[p.embID] = emb
@@ -414,9 +411,9 @@ func (s *BadgerStore) SaveIndex(collectionName string) error {
 		return err
 	}
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		key := []byte("idx:snapshot:" + coll.ID)
-		return txn.Set(key, data)
+		return tx.Set(key, data)
 	})
 }
 
@@ -494,15 +491,13 @@ const idxSnapshotPrefix = "idx:snapshot:"
 
 func (s *BadgerStore) loadIndexSnapshot(collectionID string) ([]byte, error) {
 	var data []byte
-	err := s.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(idxSnapshotPrefix + collectionID))
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get([]byte(idxSnapshotPrefix + collectionID))
 		if err != nil {
 			return err
 		}
-		return item.Value(func(val []byte) error {
-			data = cloneBytes(val)
-			return nil
-		})
+		data = val
+		return nil
 	})
 	return data, err
 }
@@ -519,7 +514,7 @@ func (s *BadgerStore) DeleteBatch(collectionID string, ids []string) error {
 		}
 	}
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		for _, id := range ids {
 			keys := [][]byte{
 				[]byte(embPrefix + collectionID + ":" + id),
@@ -527,12 +522,10 @@ func (s *BadgerStore) DeleteBatch(collectionID string, ids []string) error {
 				[]byte(embContPrefix + collectionID + ":" + id),
 			}
 			for _, k := range keys {
-				if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-					return err
-				}
+				tx.Delete(k)
 			}
 			// Clean FTS entries within the same transaction.
-			if err := deleteFTSEntries(txn, collectionID, id); err != nil {
+			if err := deleteFTSEntries(tx, collectionID, id); err != nil {
 				return err
 			}
 		}

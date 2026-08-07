@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -23,13 +22,13 @@ const (
 
 // AggregationResult holds the result of an aggregation query.
 type AggregationResult struct {
-	Type       AggregationType
+	Type        AggregationType
 	MetadataKey string
-	Count      int
-	Sum        float64
-	Avg        float64
-	Min        float64
-	Max        float64
+	Count       int
+	Sum         float64
+	Avg         float64
+	Min         float64
+	Max         float64
 }
 
 // Aggregate performs an aggregation over embedding metadata in a collection.
@@ -52,16 +51,14 @@ func (s *BadgerStore) Aggregate(collectionName string, metadataKey string, aggTy
 		return nil, err
 	}
 
-	err = s.View(func(txn *badger.Txn) error {
+	err = s.View(func(tx KVTxn) error {
 		for _, embID := range ids {
-			item, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, coll.ID, embID)))
+			data, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, coll.ID, embID)))
 			if err != nil {
 				continue
 			}
 			var emb types.Embedding
-			if err := item.Value(func(val []byte) error {
-				return unmarshal(cloneBytes(val), &emb)
-			}); err != nil {
+			if err := unmarshal(data, &emb); err != nil {
 				continue
 			}
 
@@ -124,16 +121,14 @@ func (s *BadgerStore) GroupAggregate(collectionName string, groupKey string, val
 		return nil, err
 	}
 
-	err = s.View(func(txn *badger.Txn) error {
+	err = s.View(func(tx KVTxn) error {
 		for _, embID := range ids {
-			item, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, coll.ID, embID)))
+			data, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, coll.ID, embID)))
 			if err != nil {
 				continue
 			}
 			var emb types.Embedding
-			if err := item.Value(func(val []byte) error {
-				return unmarshal(cloneBytes(val), &emb)
-			}); err != nil {
+			if err := unmarshal(data, &emb); err != nil {
 				continue
 			}
 

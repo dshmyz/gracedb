@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -12,16 +11,13 @@ import (
 // collection, simulating index corruption or loss.
 func wipeFTSCollection(t *testing.T, s *BadgerStore, collectionID string) {
 	t.Helper()
-	err := s.Update(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(ftsPrefix)
-		it := txn.NewIterator(opts)
+	err := s.Update(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(ftsPrefix))
 		defer it.Close()
-
 		var keys [][]byte
 		marker := ":" + collectionID + ":"
-		for it.Rewind(); it.Valid(); it.Next() {
-			k := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			k := it.Key()
 			if strings.Contains(string(k), marker) {
 				c := make([]byte, len(k))
 				copy(c, k)
@@ -29,9 +25,7 @@ func wipeFTSCollection(t *testing.T, s *BadgerStore, collectionID string) {
 			}
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 		return nil
 	})
@@ -100,21 +94,17 @@ func TestRebuildMemoryFTSIndex(t *testing.T) {
 	bucketID := "memory:user:u1:notes"
 
 	// Corrupt the memory FTS index.
-	if err := s.Update(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(memFTSPrefix)
-		it := txn.NewIterator(opts)
+	if err := s.Update(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(memFTSPrefix))
 		defer it.Close()
 		var keys [][]byte
-		for it.Rewind(); it.Valid(); it.Next() {
-			c := make([]byte, len(it.Item().Key()))
-			copy(c, it.Item().Key())
+		for ; it.Valid(); it.Next() {
+			c := make([]byte, len(it.Key()))
+			copy(c, it.Key())
 			keys = append(keys, c)
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 		return nil
 	}); err != nil {

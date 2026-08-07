@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/types"
 	"github.com/google/uuid"
 )
@@ -126,33 +125,33 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	err = s.Update(func(txn *badger.Txn) error {
+	err = s.Update(func(tx KVTxn) error {
 		memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, req.MemoryID))
-		if err := txn.Set(memKey, metadataJSON); err != nil {
+		if err := tx.Set(memKey, metadataJSON); err != nil {
 			return err
 		}
 
 		// Also store full content in a content key.
 		contentKey := []byte(fmt.Sprintf("%s%s:%s", memContPrefix, bucketID, req.MemoryID))
-		if err := txn.Set(contentKey, []byte(req.Content)); err != nil {
+		if err := tx.Set(contentKey, []byte(req.Content)); err != nil {
 			return err
 		}
-		if err := deleteMemoryFTSEntries(txn, bucketID, req.MemoryID); err != nil {
+		if err := deleteMemoryFTSEntries(tx, bucketID, req.MemoryID); err != nil {
 			return err
 		}
-		if err := indexMemoryFTSTxn(txn, bucketID, req.MemoryID, req.Content); err != nil {
+		if err := indexMemoryFTSTxn(tx, bucketID, req.MemoryID, req.Content); err != nil {
 			return err
 		}
 		if len(req.Vector) > 0 {
 			vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
-			if err := txn.Set(vecKey, vectorToBytes(req.Vector)); err != nil {
+			if err := tx.Set(vecKey, vectorToBytes(req.Vector)); err != nil {
 				return err
 			}
 		}
 
 		// Index: memoryID -> bucketID for lookup by ID alone.
 		idxKey := []byte(fmt.Sprintf("mem:idx:%s", req.MemoryID))
-		return txn.Set(idxKey, []byte(bucketID))
+		return tx.Set(idxKey, []byte(bucketID))
 	})
 	if err != nil {
 		return nil, err
@@ -166,9 +165,9 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 // GetMemory fetches a memory record by ID.
 func (s *BadgerStore) GetMemory(memoryID string) (*types.MemoryRecord, error) {
 	var record *types.MemoryRecord
-	err := s.View(func(txn *badger.Txn) error {
+	err := s.View(func(tx KVTxn) error {
 		var err error
-		record, err = s.loadMemory(txn, memoryID)
+		record, err = s.loadMemory(tx, memoryID)
 		return err
 	})
 	return record, err
@@ -180,9 +179,9 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 	defer s.mu.Unlock()
 
 	var record *types.MemoryRecord
-	err := s.Update(func(txn *badger.Txn) error {
+	err := s.Update(func(tx KVTxn) error {
 		var err error
-		record, err = s.loadMemory(txn, req.MemoryID)
+		record, err = s.loadMemory(tx, req.MemoryID)
 		if err != nil {
 			return err
 		}
@@ -222,30 +221,30 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 			return err
 		}
 
-		bucketID, err := extractBucketIDFromMemoryID(txn, req.MemoryID)
+		bucketID, err := extractBucketIDFromMemoryID(tx, req.MemoryID)
 		if err != nil {
 			return err
 		}
 		memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, req.MemoryID))
-		if err := txn.Set(memKey, metadataJSON); err != nil {
+		if err := tx.Set(memKey, metadataJSON); err != nil {
 			return err
 		}
 
 		contentKey := []byte(fmt.Sprintf("%s%s:%s", memContPrefix, bucketID, req.MemoryID))
-		if err := txn.Set(contentKey, []byte(record.Content)); err != nil {
+		if err := tx.Set(contentKey, []byte(record.Content)); err != nil {
 			return err
 		}
 		if req.Content != nil {
-			if err := deleteMemoryFTSEntries(txn, bucketID, req.MemoryID); err != nil {
+			if err := deleteMemoryFTSEntries(tx, bucketID, req.MemoryID); err != nil {
 				return err
 			}
-			if err := indexMemoryFTSTxn(txn, bucketID, req.MemoryID, record.Content); err != nil {
+			if err := indexMemoryFTSTxn(tx, bucketID, req.MemoryID, record.Content); err != nil {
 				return err
 			}
 		}
 		vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
 		if req.Vector != nil {
-			return txn.Set(vecKey, vectorToBytes(req.Vector))
+			return tx.Set(vecKey, vectorToBytes(req.Vector))
 		}
 		return nil
 	})
@@ -263,10 +262,10 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
-		bucketID, err := extractBucketIDFromMemoryID(txn, memoryID)
+	return s.Update(func(tx KVTxn) error {
+		bucketID, err := extractBucketIDFromMemoryID(tx, memoryID)
 		if err != nil {
-			if err == badger.ErrKeyNotFound {
+			if err == ErrKVNotFound {
 				return types.ErrNotFound
 			}
 			return err
@@ -278,11 +277,9 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 			[]byte(fmt.Sprintf("mem:idx:%s", memoryID)),
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
-		if err := deleteMemoryFTSEntries(txn, bucketID, memoryID); err != nil {
+		if err := deleteMemoryFTSEntries(tx, bucketID, memoryID); err != nil {
 			return err
 		}
 		if idx, ok := s.memoryIndexes[bucketID]; ok {
@@ -372,9 +369,9 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 	now := time.Now()
 	for _, score := range matched {
 		var rec *types.MemoryRecord
-		err := s.View(func(txn *badger.Txn) error {
+		err := s.View(func(tx KVTxn) error {
 			var err error
-			rec, err = s.loadMemory(txn, score.memoryID)
+			rec, err = s.loadMemory(tx, score.memoryID)
 			return err
 		})
 		if err != nil || rec == nil || memoryExpired(rec) {
@@ -507,9 +504,9 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 	cands := make([]candidate, 0, len(memIDs))
 	for _, id := range memIDs {
 		var rec *types.MemoryRecord
-		err := s.View(func(txn *badger.Txn) error {
+		err := s.View(func(tx KVTxn) error {
 			var err error
-			rec, err = s.loadMemory(txn, id)
+			rec, err = s.loadMemory(tx, id)
 			return err
 		})
 		if err != nil || rec == nil || memoryExpired(rec) {
@@ -551,13 +548,11 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 func (s *BadgerStore) scanBucketMemoryIDs(bucketID string) ([]string, error) {
 	var ids []string
 	prefix := []byte(fmt.Sprintf("%s%s:", memPrefix, bucketID))
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			ids = append(ids, string(key[len(prefix):]))
 		}
 		return nil
@@ -570,32 +565,23 @@ func (s *BadgerStore) scanBucketMemoryIDs(bucketID string) ([]string, error) {
 // mem:fts: prefix namespace, separate from collection fts:, so this cannot be
 // served by RebuildFTSIndex. It mirrors that method for the memory domain.
 func (s *BadgerStore) RebuildMemoryFTSIndex(bucketID string) error {
-	return s.Update(func(txn *badger.Txn) error {
-		if err := deleteBucketMemoryFTSTxn(txn, bucketID); err != nil {
+	return s.Update(func(tx KVTxn) error {
+		if err := deleteBucketMemoryFTSTxn(tx, bucketID); err != nil {
 			return err
 		}
 
 		// Rebuild from stored content keys.
 		prefix := []byte(fmt.Sprintf("%s%s:", memContPrefix, bucketID))
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			memoryID := string(key[len(prefix):])
-			var content string
-			if err := it.Item().Value(func(val []byte) error {
-				content = string(cloneBytes(val))
-				return nil
-			}); err != nil {
-				return err
-			}
+			content := string(it.Value())
 			if content == "" {
 				continue
 			}
-			if err := indexMemoryFTSTxn(txn, bucketID, memoryID, content); err != nil {
+			if err := indexMemoryFTSTxn(tx, bucketID, memoryID, content); err != nil {
 				return err
 			}
 		}
@@ -604,16 +590,13 @@ func (s *BadgerStore) RebuildMemoryFTSIndex(bucketID string) error {
 }
 
 // deleteBucketMemoryFTSTxn removes every mem:fts: key belonging to a bucket.
-func deleteBucketMemoryFTSTxn(txn *badger.Txn, bucketID string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(memFTSPrefix)
-	it := txn.NewIterator(opts)
+func deleteBucketMemoryFTSTxn(tx KVTxn, bucketID string) error {
+	it := tx.NewIterator([]byte(memFTSPrefix))
 	defer it.Close()
-
 	var keys [][]byte
 	marker := ":" + bucketID + ":"
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		if strings.Contains(string(key), marker) {
 			c := make([]byte, len(key))
 			copy(c, key)
@@ -621,64 +604,50 @@ func deleteBucketMemoryFTSTxn(txn *badger.Txn, bucketID string) error {
 		}
 	}
 	for _, k := range keys {
-		if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
+		tx.Delete(k)
 	}
 	return nil
 }
 
-func (s *BadgerStore) loadMemory(txn *badger.Txn, memoryID string) (*types.MemoryRecord, error) {
+func (s *BadgerStore) loadMemory(tx KVTxn, memoryID string) (*types.MemoryRecord, error) {
 	// Look up bucket ID via index.
 	idxKey := []byte(fmt.Sprintf("mem:idx:%s", memoryID))
-	idxItem, err := txn.Get(idxKey)
+	idxVal, err := tx.Get(idxKey)
 	if err != nil {
-		if err == badger.ErrKeyNotFound {
+		if err == ErrKVNotFound {
 			return nil, types.ErrNotFound
 		}
 		return nil, err
 	}
 
 	var bucketID string
-	idxItem.Value(func(val []byte) error {
-		bucketID = string(cloneBytes(val))
-		return nil
-	})
+	bucketID = string(idxVal)
 
 	memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID))
-	item, err := txn.Get(memKey)
+	metaVal, err := tx.Get(memKey)
 	if err != nil {
-		if err == badger.ErrKeyNotFound {
+		if err == ErrKVNotFound {
 			return nil, types.ErrNotFound
 		}
 		return nil, err
 	}
 
 	var metadata map[string]any
-	err = item.Value(func(val []byte) error {
-		return json.Unmarshal(val, &metadata)
-	})
-	if err != nil {
+	if err := json.Unmarshal(metaVal, &metadata); err != nil {
 		return nil, err
 	}
 
 	// Load content.
 	contentKey := []byte(fmt.Sprintf("%s%s:%s", memContPrefix, bucketID, memoryID))
 	var content string
-	cItem, cErr := txn.Get(contentKey)
+	cVal, cErr := tx.Get(contentKey)
 	if cErr == nil {
-		cItem.Value(func(val []byte) error {
-			content = string(cloneBytes(val))
-			return nil
-		})
+		content = string(cVal)
 	}
 	var vector []float32
 	vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, memoryID))
-	if vItem, vErr := txn.Get(vecKey); vErr == nil {
-		vItem.Value(func(val []byte) error {
-			vector = bytesToVector(cloneBytes(val))
-			return nil
-		})
+	if vVal, vErr := tx.Get(vecKey); vErr == nil {
+		vector = bytesToVector(vVal)
 	}
 
 	record := &types.MemoryRecord{
@@ -842,35 +811,27 @@ func (s *BadgerStore) searchMemoryVectors(ctx context.Context, bucketID string, 
 func (s *BadgerStore) readMemoryVectors(ctx context.Context, bucketID string) (map[string][]float32, error) {
 	vectors := make(map[string][]float32)
 	prefix := []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
 		var count int
-		for it.Rewind(); it.Valid(); it.Next() {
+		for ; it.Valid(); it.Next() {
 			if count%100 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
 			count++
-			key := it.Item().Key()
+			key := it.Key()
 			memoryID := string(key[len(prefix):])
-			if err := it.Item().Value(func(val []byte) error {
-				vectors[memoryID] = bytesToVector(cloneBytes(val))
-				return nil
-			}); err != nil {
-				return err
-			}
+			vectors[memoryID] = bytesToVector(it.Value())
 		}
 		return nil
 	})
 	return vectors, err
 }
 
-func indexMemoryFTSTxn(txn *badger.Txn, bucketID, memoryID, content string) error {
+func indexMemoryFTSTxn(tx KVTxn, bucketID, memoryID, content string) error {
 	rawCounts := countRawTokens(content)
 	counts := make(map[string]int)
 	for token, count := range rawCounts {
@@ -883,31 +844,26 @@ func indexMemoryFTSTxn(txn *badger.Txn, bucketID, memoryID, content string) erro
 			count = 255
 		}
 		key := []byte(fmt.Sprintf("%s%s:%s:%s", memFTSPrefix, term, bucketID, memoryID))
-		if err := txn.Set(key, []byte{byte(count)}); err != nil {
+		if err := tx.Set(key, []byte{byte(count)}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func deleteMemoryFTSEntries(txn *badger.Txn, bucketID, memoryID string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(memFTSPrefix)
-	it := txn.NewIterator(opts)
+func deleteMemoryFTSEntries(tx KVTxn, bucketID, memoryID string) error {
+	it := tx.NewIterator([]byte(memFTSPrefix))
 	defer it.Close()
-
 	suffix := ":" + bucketID + ":" + memoryID
 	var toDelete [][]byte
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		if strings.HasSuffix(string(key), suffix) {
 			toDelete = append(toDelete, cloneBytes(key))
 		}
 	}
 	for _, key := range toDelete {
-		if err := txn.Delete(key); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
+		tx.Delete(key)
 	}
 	return nil
 }
@@ -979,19 +935,18 @@ func (s *BadgerStore) searchMemoryFTSTerm(ctx context.Context, bucketID, token s
 	searchTerm := strings.TrimPrefix(token, "*:")
 	docScores := make(map[string]float64)
 
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
+	err := s.View(func(tx KVTxn) error {
+		var start []byte
 		if isPrefix {
-			opts.Prefix = []byte(memFTSPrefix)
+			start = []byte(memFTSPrefix)
 		} else {
-			opts.Prefix = []byte(fmt.Sprintf("%s%s:%s:", memFTSPrefix, searchTerm, bucketID))
+			start = []byte(fmt.Sprintf("%s%s:%s:", memFTSPrefix, searchTerm, bucketID))
 		}
-		it := txn.NewIterator(opts)
+		it := tx.NewIterator(start)
 		defer it.Close()
-
 		bucketMarker := ":" + bucketID + ":"
 		var count int
-		for it.Rewind(); it.Valid(); it.Next() {
+		for ; it.Valid(); it.Next() {
 			if count%100 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -999,7 +954,7 @@ func (s *BadgerStore) searchMemoryFTSTerm(ctx context.Context, bucketID, token s
 			}
 			count++
 
-			keyStr := string(it.Item().Key())
+			keyStr := string(it.Key())
 			var memoryID string
 			if isPrefix {
 				rest := keyStr[len(memFTSPrefix):]
@@ -1013,18 +968,14 @@ func (s *BadgerStore) searchMemoryFTSTerm(ctx context.Context, bucketID, token s
 				}
 				memoryID = rest[idx+len(bucketMarker):]
 			} else {
-				memoryID = keyStr[len(opts.Prefix):]
+				memoryID = keyStr[len(start):]
 			}
 
-			if err := it.Item().Value(func(val []byte) error {
-				if len(val) > 0 {
-					docScores[memoryID] += float64(val[0])
-				} else {
-					docScores[memoryID]++
-				}
-				return nil
-			}); err != nil {
-				return err
+			val := it.Value()
+			if len(val) > 0 {
+				docScores[memoryID] += float64(val[0])
+			} else {
+				docScores[memoryID]++
 			}
 		}
 		return nil
@@ -1035,12 +986,10 @@ func (s *BadgerStore) searchMemoryFTSTerm(ctx context.Context, bucketID, token s
 func (s *BadgerStore) memoryDocumentCount(ctx context.Context, bucketID string) (int, error) {
 	prefix := []byte(fmt.Sprintf("%s%s:", memContPrefix, bucketID))
 	var count int
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		for ; it.Valid(); it.Next() {
 			if count%100 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -1055,26 +1004,21 @@ func (s *BadgerStore) memoryDocumentCount(ctx context.Context, bucketID string) 
 
 func (s *BadgerStore) memoryBucketID(memoryID string) (string, error) {
 	var bucketID string
-	err := s.View(func(txn *badger.Txn) error {
+	err := s.View(func(tx KVTxn) error {
 		var err error
-		bucketID, err = extractBucketIDFromMemoryID(txn, memoryID)
+		bucketID, err = extractBucketIDFromMemoryID(tx, memoryID)
 		return err
 	})
 	return bucketID, err
 }
 
-func extractBucketIDFromMemoryID(txn *badger.Txn, memoryID string) (string, error) {
+func extractBucketIDFromMemoryID(tx KVTxn, memoryID string) (string, error) {
 	idxKey := []byte(fmt.Sprintf("mem:idx:%s", memoryID))
-	idxItem, err := txn.Get(idxKey)
+	val, err := tx.Get(idxKey)
 	if err != nil {
 		return "", err
 	}
-	var bucketID string
-	idxItem.Value(func(val []byte) error {
-		bucketID = string(cloneBytes(val))
-		return nil
-	})
-	return bucketID, nil
+	return string(val), nil
 }
 
 func memoryExpired(record *types.MemoryRecord) bool {
@@ -1181,17 +1125,17 @@ func archivedRatioThreshold(v float64) float64 {
 // refreshes LastAccessAt to now.
 func (s *BadgerStore) TouchMemory(bucketID, memoryID string) error {
 	_ = bucketID // bucket is derived from memoryID's index
-	return s.Update(func(txn *badger.Txn) error {
-		return touchMemoryTxn(txn, memoryID, time.Now())
+	return s.Update(func(tx KVTxn) error {
+		return touchMemoryTxn(tx, memoryID, time.Now())
 	})
 }
 
 // TouchMemories atomically records access for many memories in one transaction.
 func (s *BadgerStore) TouchMemories(memoryIDs []string) error {
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		now := time.Now()
 		for _, id := range memoryIDs {
-			if err := touchMemoryTxn(txn, id, now); err != nil && err != badger.ErrKeyNotFound {
+			if err := touchMemoryTxn(tx, id, now); err != nil && err != ErrKVNotFound {
 				return err
 			}
 		}
@@ -1201,23 +1145,21 @@ func (s *BadgerStore) TouchMemories(memoryIDs []string) error {
 
 // touchMemoryTxn updates the access bookkeeping for a single memory inside an
 // existing transaction.
-func touchMemoryTxn(txn *badger.Txn, memoryID string, now time.Time) error {
-	bucketID, err := extractBucketIDFromMemoryID(txn, memoryID)
+func touchMemoryTxn(tx KVTxn, memoryID string, now time.Time) error {
+	bucketID, err := extractBucketIDFromMemoryID(tx, memoryID)
 	if err != nil {
-		if err == badger.ErrKeyNotFound {
-			return badger.ErrKeyNotFound
+		if err == ErrKVNotFound {
+			return ErrKVNotFound
 		}
 		return err
 	}
 	memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID))
-	item, err := txn.Get(memKey)
+	val, err := tx.Get(memKey)
 	if err != nil {
 		return err
 	}
 	var metadata map[string]any
-	if err := item.Value(func(val []byte) error {
-		return json.Unmarshal(val, &metadata)
-	}); err != nil {
+	if err := json.Unmarshal(val, &metadata); err != nil {
 		return err
 	}
 	if metadata == nil {
@@ -1244,7 +1186,7 @@ func touchMemoryTxn(txn *badger.Txn, memoryID string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return txn.Set(memKey, b)
+	return tx.Set(memKey, b)
 }
 
 // ArchiveWeakMemories scans a bucket and archives (or un-archives) memories that
@@ -1266,9 +1208,9 @@ func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) 
 	var toChange []string
 	for _, id := range memIDs {
 		var rec *types.MemoryRecord
-		err := s.View(func(txn *badger.Txn) error {
+		err := s.View(func(tx KVTxn) error {
 			var err error
-			rec, err = s.loadMemory(txn, id)
+			rec, err = s.loadMemory(tx, id)
 			return err
 		})
 		if err != nil || rec == nil || memoryExpired(rec) {
@@ -1293,9 +1235,9 @@ func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) 
 		return 0, nil
 	}
 
-	err = s.Update(func(txn *badger.Txn) error {
+	err = s.Update(func(tx KVTxn) error {
 		for _, id := range toChange {
-			if err := setMemoryArchivedTxn(txn, id, true); err != nil {
+			if err := setMemoryArchivedTxn(tx, id, true); err != nil {
 				return err
 			}
 		}
@@ -1305,20 +1247,18 @@ func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) 
 }
 
 // setMemoryArchivedTxn sets a memory's Archived flag and persists it.
-func setMemoryArchivedTxn(txn *badger.Txn, memoryID string, archived bool) error {
-	bucketID, err := extractBucketIDFromMemoryID(txn, memoryID)
+func setMemoryArchivedTxn(tx KVTxn, memoryID string, archived bool) error {
+	bucketID, err := extractBucketIDFromMemoryID(tx, memoryID)
 	if err != nil {
 		return err
 	}
 	memKey := []byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID))
-	item, err := txn.Get(memKey)
+	val, err := tx.Get(memKey)
 	if err != nil {
 		return err
 	}
 	var metadata map[string]any
-	if err := item.Value(func(val []byte) error {
-		return json.Unmarshal(val, &metadata)
-	}); err != nil {
+	if err := json.Unmarshal(val, &metadata); err != nil {
 		return err
 	}
 	if metadata == nil {
@@ -1330,5 +1270,5 @@ func setMemoryArchivedTxn(txn *badger.Txn, memoryID string, archived bool) error
 	if err != nil {
 		return err
 	}
-	return txn.Set(memKey, b)
+	return tx.Set(memKey, b)
 }

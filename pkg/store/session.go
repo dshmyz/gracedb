@@ -5,9 +5,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
-	"github.com/google/uuid"
 	"github.com/dshmyz/gracedb/pkg/types"
+	"github.com/google/uuid"
 )
 
 const (
@@ -29,12 +28,12 @@ func (s *BadgerStore) CreateSession(name string) (*types.Session, error) {
 		UpdatedAt: now,
 	}
 
-	err := s.Update(func(txn *badger.Txn) error {
+	err := s.Update(func(tx KVTxn) error {
 		data, err := marshal(sess)
 		if err != nil {
 			return err
 		}
-		return txn.Set([]byte(sesPrefix+sess.ID), data)
+		return tx.Set([]byte(sesPrefix+sess.ID), data)
 	})
 	if err != nil {
 		return nil, err
@@ -45,15 +44,13 @@ func (s *BadgerStore) CreateSession(name string) (*types.Session, error) {
 // GetSession retrieves a session by ID.
 func (s *BadgerStore) GetSession(id string) (*types.Session, error) {
 	var sess *types.Session
-	err := s.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(sesPrefix + id))
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get([]byte(sesPrefix + id))
 		if err != nil {
 			return toNotFound(err)
 		}
-		return item.Value(func(val []byte) error {
-			sess = &types.Session{}
-			return unmarshal(cloneBytes(val), sess)
-		})
+		sess = &types.Session{}
+		return unmarshal(val, sess)
 	})
 	return sess, err
 }
@@ -61,25 +58,15 @@ func (s *BadgerStore) GetSession(id string) (*types.Session, error) {
 // ListSessions returns all sessions.
 func (s *BadgerStore) ListSessions() ([]*types.Session, error) {
 	var result []*types.Session
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(sesPrefix)
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(sesPrefix))
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			err := item.Value(func(val []byte) error {
-				sess := &types.Session{}
-				if err := unmarshal(cloneBytes(val), sess); err != nil {
-					return err
-				}
-				result = append(result, sess)
-				return nil
-			})
-			if err != nil {
+		for ; it.Valid(); it.Next() {
+			sess := &types.Session{}
+			if err := unmarshal(it.Value(), sess); err != nil {
 				return err
 			}
+			result = append(result, sess)
 		}
 		return nil
 	})
@@ -91,23 +78,17 @@ func (s *BadgerStore) DeleteSession(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
-		if err := txn.Delete([]byte(sesPrefix + id)); err != nil && err != badger.ErrKeyNotFound {
-			return err
-		}
+	return s.Update(func(tx KVTxn) error {
+		tx.Delete([]byte(sesPrefix + id))
 		prefix := []byte(fmt.Sprintf("%s%s:", msgPrefix, id))
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := make([]byte, len(it.Item().Key()))
-			copy(key, it.Item().Key())
-			if err := txn.Delete(key); err != nil {
-				it.Close()
+		it := tx.NewIterator(prefix)
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
+			if err := tx.Delete(key); err != nil {
 				return err
 			}
 		}
-		it.Close()
 		return nil
 	})
 }
@@ -129,31 +110,29 @@ func (s *BadgerStore) AddMessage(msg *types.Message) error {
 		return err
 	}
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		data, err := marshal(msg)
 		if err != nil {
 			return err
 		}
-		if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", msgPrefix, msg.SessionID, msg.ID)), data); err != nil {
+		if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", msgPrefix, msg.SessionID, msg.ID)), data); err != nil {
 			return err
 		}
 		// Update session's UpdatedAt.
-		sessItem, err := txn.Get([]byte(sesPrefix + msg.SessionID))
+		sessVal, err := tx.Get([]byte(sesPrefix + msg.SessionID))
 		if err != nil {
 			return err
 		}
-		return sessItem.Value(func(val []byte) error {
-			sess := &types.Session{}
-			if err := unmarshal(cloneBytes(val), sess); err != nil {
-				return err
-			}
-			sess.UpdatedAt = time.Now()
-			data, err := marshal(sess)
-			if err != nil {
-				return err
-			}
-			return txn.Set([]byte(sesPrefix+msg.SessionID), data)
-		})
+		sess := &types.Session{}
+		if err := unmarshal(sessVal, sess); err != nil {
+			return err
+		}
+		sess.UpdatedAt = time.Now()
+		data, err = marshal(sess)
+		if err != nil {
+			return err
+		}
+		return tx.Set([]byte(sesPrefix+msg.SessionID), data)
 	})
 }
 
@@ -172,25 +151,15 @@ func (s *BadgerStore) GetSessionHistory(sessionID string, limit int) ([]*types.M
 // GetMessages returns all messages for a session, ordered by creation time.
 func (s *BadgerStore) GetMessages(sessionID string) ([]*types.Message, error) {
 	var msgs []*types.Message
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(fmt.Sprintf("%s%s:", msgPrefix, sessionID))
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(fmt.Sprintf("%s%s:", msgPrefix, sessionID)))
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			err := item.Value(func(val []byte) error {
-				msg := &types.Message{}
-				if err := unmarshal(cloneBytes(val), msg); err != nil {
-					return err
-				}
-				msgs = append(msgs, msg)
-				return nil
-			})
-			if err != nil {
+		for ; it.Valid(); it.Next() {
+			msg := &types.Message{}
+			if err := unmarshal(it.Value(), msg); err != nil {
 				return err
 			}
+			msgs = append(msgs, msg)
 		}
 		return nil
 	})
@@ -205,8 +174,8 @@ func (s *BadgerStore) DeleteMessage(sessionID, messageID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
-		return txn.Delete([]byte(fmt.Sprintf("%s%s:%s", msgPrefix, sessionID, messageID)))
+	return s.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte(fmt.Sprintf("%s%s:%s", msgPrefix, sessionID, messageID)))
 	})
 }
 
@@ -222,27 +191,25 @@ func (s *BadgerStore) CreateDocument(doc *types.Document) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		data, err := marshal(doc)
 		if err != nil {
 			return err
 		}
-		return txn.Set([]byte(docPrefix+doc.ID), data)
+		return tx.Set([]byte(docPrefix+doc.ID), data)
 	})
 }
 
 // GetDocument retrieves a document by ID.
 func (s *BadgerStore) GetDocument(id string) (*types.Document, error) {
 	var doc *types.Document
-	err := s.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(docPrefix + id))
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get([]byte(docPrefix + id))
 		if err != nil {
 			return toNotFound(err)
 		}
-		return item.Value(func(val []byte) error {
-			doc = &types.Document{}
-			return unmarshal(cloneBytes(val), doc)
-		})
+		doc = &types.Document{}
+		return unmarshal(val, doc)
 	})
 	return doc, err
 }
@@ -250,25 +217,15 @@ func (s *BadgerStore) GetDocument(id string) (*types.Document, error) {
 // ListDocuments returns all documents.
 func (s *BadgerStore) ListDocuments() ([]*types.Document, error) {
 	var result []*types.Document
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(docPrefix)
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(docPrefix))
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			err := item.Value(func(val []byte) error {
-				doc := &types.Document{}
-				if err := unmarshal(cloneBytes(val), doc); err != nil {
-					return err
-				}
-				result = append(result, doc)
-				return nil
-			})
-			if err != nil {
+		for ; it.Valid(); it.Next() {
+			doc := &types.Document{}
+			if err := unmarshal(it.Value(), doc); err != nil {
 				return err
 			}
+			result = append(result, doc)
 		}
 		return nil
 	})
@@ -280,8 +237,8 @@ func (s *BadgerStore) DeleteDocument(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
-		return txn.Delete([]byte(docPrefix + id))
+	return s.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte(docPrefix + id))
 	})
 }
 

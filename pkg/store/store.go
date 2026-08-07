@@ -16,6 +16,7 @@ import (
 // BadgerStore is the Badger-backed storage layer for gracedb.
 type BadgerStore struct {
 	db      *badger.DB
+	kv      KVBackend
 	config  *types.Config
 	mu      sync.RWMutex
 	indexes map[string]index.Index // collectionID → in-memory vector index
@@ -39,19 +40,28 @@ type BadgerStore struct {
 	cleanupDone   chan struct{}
 }
 
-// New creates and opens a BadgerStore.
+// New creates and opens a BadgerStore backed by badger at cfg.Path.
 func New(cfg *types.Config) (*BadgerStore, error) {
-	opts := badger.DefaultOptions(cfg.Path).
-		WithInMemory(cfg.Path == "").
-		WithValueLogFileSize(100 * 1024 * 1024)
+	return NewWithKV(cfg, nil)
+}
 
-	if cfg.Path == "" {
-		opts = opts.WithInMemory(true)
-	}
-
-	db, err := badger.Open(opts)
-	if err != nil {
-		return nil, err
+// NewWithKV creates a BadgerStore over a caller-provided KVBackend. When kv is
+// nil, a default badger backend is opened (persistent at cfg.Path, or in-memory
+// when cfg.Path is ""). graph and rdf share the same kv, so a non-badger backend
+// fully replaces storage.
+func NewWithKV(cfg *types.Config, kv KVBackend) (*BadgerStore, error) {
+	if kv == nil {
+		opts := badger.DefaultOptions(cfg.Path).
+			WithInMemory(cfg.Path == "").
+			WithValueLogFileSize(100 * 1024 * 1024)
+		if cfg.Path == "" {
+			opts = opts.WithInMemory(true)
+		}
+		db, err := badger.Open(opts)
+		if err != nil {
+			return nil, err
+		}
+		kv = newBadgerKV(db)
 	}
 
 	idxType := cfg.IndexType
@@ -60,7 +70,7 @@ func New(cfg *types.Config) (*BadgerStore, error) {
 	}
 
 	st := &BadgerStore{
-		db:            db,
+		kv:            kv,
 		config:        cfg,
 		indexes:       make(map[string]index.Index),
 		memoryIndexes: make(map[string]index.Index),
@@ -84,7 +94,7 @@ func (s *BadgerStore) getStrengthCfg() *types.StrengthConfig {
 	return s.strengthCfg.Load()
 }
 
-// Close drains in-flight operations and closes the Badger database.
+// Close drains in-flight operations and closes the underlying backend.
 func (s *BadgerStore) Close() error {
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
@@ -102,7 +112,7 @@ func (s *BadgerStore) Close() error {
 		<-s.cleanupDone
 	}
 
-	return s.db.Close()
+	return s.kv.Close()
 }
 
 // Ready reports whether the store is accessible and not closing.
@@ -114,37 +124,47 @@ func (s *BadgerStore) Ready() bool {
 	}
 	s.closeMu.RUnlock()
 
-	err := s.db.View(func(txn *badger.Txn) error {
+	err := s.kv.View(func(tx KVTxn) error {
 		return nil
 	})
 	return err == nil
 }
 
-// DB returns the raw Badger DB for advanced operations.
+// DB returns the raw Badger DB for advanced operations. It is non-nil only when
+// the underlying backend is badger (the default); for a custom KVBackend it
+// returns nil. Prefer KV() for backend-agnostic access.
 func (s *BadgerStore) DB() *badger.DB {
-	return s.db
+	if b, ok := s.kv.(*badgerKV); ok {
+		return b.db
+	}
+	return nil
 }
 
-// View wraps db.View with close protection.
-func (s *BadgerStore) View(fn func(txn *badger.Txn) error) error {
+// KV returns the underlying KVBackend backend-agnostic handle.
+func (s *BadgerStore) KV() KVBackend {
+	return s.kv
+}
+
+// View runs fn inside a read-only transaction.
+func (s *BadgerStore) View(fn func(tx KVTxn) error) error {
 	s.closeMu.RLock()
 	if s.closed {
 		s.closeMu.RUnlock()
 		return types.ErrClosed
 	}
 	defer s.closeMu.RUnlock()
-	return s.db.View(fn)
+	return s.kv.View(fn)
 }
 
-// Update wraps db.Update with close protection.
-func (s *BadgerStore) Update(fn func(txn *badger.Txn) error) error {
+// Update runs fn inside an atomic read-write transaction.
+func (s *BadgerStore) Update(fn func(tx KVTxn) error) error {
 	s.closeMu.RLock()
 	if s.closed {
 		s.closeMu.RUnlock()
 		return types.ErrClosed
 	}
 	defer s.closeMu.RUnlock()
-	return s.db.Update(fn)
+	return s.kv.Update(fn)
 }
 
 // StartMemoryCleanup launches a background goroutine that periodically removes
@@ -193,36 +213,24 @@ func (s *BadgerStore) StartMemoryCleanup(ctx context.Context) {
 func (s *BadgerStore) deleteExpiredMemories() (int, error) {
 	var expired []string
 
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte("mem:idx:")
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("mem:idx:"))
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			key := it.Item().Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			memoryID := string(key[len("mem:idx:"):])
 
 			// Load metadata to check TTL.
-			idxItem := it.Item()
-			var bucketID string
-			if err := idxItem.Value(func(val []byte) error {
-				bucketID = string(cloneBytes(val))
-				return nil
-			}); err != nil {
-				continue
-			}
+			bucketID := string(it.Value())
 
 			memKey := []byte("mem:" + bucketID + ":" + memoryID)
-			metaItem, err := txn.Get(memKey)
+			metaVal, err := tx.Get(memKey)
 			if err != nil {
 				continue
 			}
 
 			var metadata map[string]any
-			if err := metaItem.Value(func(val []byte) error {
-				return json.Unmarshal(cloneBytes(val), &metadata)
-			}); err != nil {
+			if err := json.Unmarshal(metaVal, &metadata); err != nil {
 				continue
 			}
 
@@ -270,17 +278,14 @@ func isMetadataExpired(metadata map[string]any) bool {
 // DeleteMemoryDirect deletes a memory by ID for the cleanup goroutine.
 func (s *BadgerStore) DeleteMemoryDirect(memoryID string) error {
 	var bucketID string
-	err := s.Update(func(txn *badger.Txn) error {
+	err := s.Update(func(tx KVTxn) error {
 		// Look up bucket ID via index.
 		idxKey := []byte("mem:idx:" + memoryID)
-		idxItem, err := txn.Get(idxKey)
+		val, err := tx.Get(idxKey)
 		if err != nil {
 			return err
 		}
-		idxItem.Value(func(val []byte) error {
-			bucketID = string(cloneBytes(val))
-			return nil
-		})
+		bucketID = string(val)
 
 		keys := [][]byte{
 			[]byte("mem:" + bucketID + ":" + memoryID),
@@ -289,11 +294,9 @@ func (s *BadgerStore) DeleteMemoryDirect(memoryID string) error {
 			idxKey,
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
-		if err := deleteMemoryFTSEntries(txn, bucketID, memoryID); err != nil {
+		if err := deleteMemoryFTSEntries(tx, bucketID, memoryID); err != nil {
 			return err
 		}
 		return nil

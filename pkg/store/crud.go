@@ -6,9 +6,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
-	"github.com/google/uuid"
 	"github.com/dshmyz/gracedb/pkg/types"
+	"github.com/google/uuid"
 )
 
 const (
@@ -55,7 +54,7 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 	defer s.mu.Unlock()
 
 	embIDs := make([]string, n)
-	err = s.Update(func(txn *badger.Txn) error {
+	err = s.Update(func(tx KVTxn) error {
 		for i := 0; i < n; i++ {
 			embID := uuid.New().String()
 			embIDs[i] = embID
@@ -75,7 +74,7 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 			if i < len(metadata) {
 				emb.Metadata = metadata[i]
 			}
-			if err := writeEmbeddingTxn(txn, emb); err != nil {
+			if err := writeEmbeddingTxn(tx, emb); err != nil {
 				return err
 			}
 		}
@@ -106,8 +105,8 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 func (s *BadgerStore) writeEmbedding(emb *types.Embedding) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.Update(func(txn *badger.Txn) error {
-		return writeEmbeddingTxn(txn, emb)
+	err := s.Update(func(tx KVTxn) error {
+		return writeEmbeddingTxn(tx, emb)
 	})
 	if err != nil {
 		return err
@@ -119,7 +118,7 @@ func (s *BadgerStore) writeEmbedding(emb *types.Embedding) error {
 	return nil
 }
 
-func writeEmbeddingTxn(txn *badger.Txn, emb *types.Embedding) error {
+func writeEmbeddingTxn(tx KVTxn, emb *types.Embedding) error {
 	if emb.Vector == nil || len(emb.Vector) == 0 {
 		return types.ErrInvalidVector
 	}
@@ -145,19 +144,19 @@ func writeEmbeddingTxn(txn *badger.Txn, emb *types.Embedding) error {
 	if err != nil {
 		return err
 	}
-	if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", embPrefix, emb.CollectionID, emb.ID)), data); err != nil {
+	if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", embPrefix, emb.CollectionID, emb.ID)), data); err != nil {
 		return err
 	}
 
 	// emb:vec:{collectionID}:{embID} → binary vector
 	vecData := vectorToBytes(emb.Vector)
-	if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", embVecPrefix, emb.CollectionID, emb.ID)), vecData); err != nil {
+	if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", embVecPrefix, emb.CollectionID, emb.ID)), vecData); err != nil {
 		return err
 	}
 
 	// emb:content:{collectionID}:{embID} → content text (for FTS)
 	if emb.Content != "" {
-		if err := txn.Set([]byte(fmt.Sprintf("%s%s:%s", embContPrefix, emb.CollectionID, emb.ID)), []byte(emb.Content)); err != nil {
+		if err := tx.Set([]byte(fmt.Sprintf("%s%s:%s", embContPrefix, emb.CollectionID, emb.ID)), []byte(emb.Content)); err != nil {
 			return err
 		}
 	}
@@ -193,28 +192,23 @@ func (s *BadgerStore) GetEmbedding(collectionID, embID string, includeVector boo
 	var emb *types.Embedding
 	var vec []float32
 
-	err := s.View(func(txn *badger.Txn) error {
-		item, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, collectionID, embID)))
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", embPrefix, collectionID, embID)))
 		if err != nil {
 			return toNotFound(err)
 		}
-		if err := item.Value(func(val []byte) error {
-			emb = &types.Embedding{}
-			return unmarshal(cloneBytes(val), emb)
-		}); err != nil {
+		emb = &types.Embedding{}
+		if err := unmarshal(val, emb); err != nil {
 			return err
 		}
 
 		if includeVector {
-			item, err := txn.Get([]byte(fmt.Sprintf("%s%s:%s", embVecPrefix, collectionID, embID)))
-			if err != nil && err != badger.ErrKeyNotFound {
+			val, err := tx.Get([]byte(fmt.Sprintf("%s%s:%s", embVecPrefix, collectionID, embID)))
+			if err != nil && err != ErrKVNotFound {
 				return err
 			}
 			if err == nil {
-				item.Value(func(val []byte) error {
-					vec = bytesToVector(cloneBytes(val))
-					return nil
-				})
+				vec = bytesToVector(val)
 			}
 		}
 		return nil
@@ -238,9 +232,9 @@ func (s *BadgerStore) DeleteEmbedding(collectionID, embID string) error {
 		idx.RemoveVector(embID)
 	}
 
-	return s.Update(func(txn *badger.Txn) error {
+	return s.Update(func(tx KVTxn) error {
 		// Clean FTS entries within the same transaction.
-		if err := deleteFTSEntries(txn, collectionID, embID); err != nil {
+		if err := deleteFTSEntries(tx, collectionID, embID); err != nil {
 			return err
 		}
 
@@ -250,9 +244,7 @@ func (s *BadgerStore) DeleteEmbedding(collectionID, embID string) error {
 			[]byte(fmt.Sprintf("%s%s:%s", embContPrefix, collectionID, embID)),
 		}
 		for _, k := range keys {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 		return nil
 	})
@@ -263,24 +255,17 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(fmt.Sprintf("%s%s:", embPrefix, collectionID))
-		it := txn.NewIterator(opts)
+	return s.Update(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(fmt.Sprintf("%s%s:", embPrefix, collectionID)))
 		defer it.Close()
-
 		var embIDs []string
 		var toDelete [][]byte
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
+		for ; it.Valid(); it.Next() {
 			var embData *types.Embedding
-			item.Value(func(val []byte) error {
-				e := &types.Embedding{}
-				if unmarshal(cloneBytes(val), e) == nil {
-					embData = e
-				}
-				return nil
-			})
+			e := &types.Embedding{}
+			if unmarshal(it.Value(), e) == nil {
+				embData = e
+			}
 			if embData != nil && embData.DocID == docID {
 				id := embData.ID
 				embIDs = append(embIDs, id)
@@ -293,14 +278,12 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 		}
 
 		for _, k := range toDelete {
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 
 		// Clean FTS entries for all deleted embeddings.
 		for _, id := range embIDs {
-			if err := deleteFTSEntries(txn, collectionID, id); err != nil {
+			if err := deleteFTSEntries(tx, collectionID, id); err != nil {
 				return err
 			}
 		}
@@ -320,15 +303,11 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 func (s *BadgerStore) ListEmbeddingIDs(collectionID string) ([]string, error) {
 	var ids []string
 	prefix := []byte(fmt.Sprintf("%s%s:", embPrefix, collectionID))
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			key := item.Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			embID := string(key[len(prefix):])
 			ids = append(ids, embID)
 		}
@@ -341,20 +320,13 @@ func (s *BadgerStore) ListEmbeddingIDs(collectionID string) ([]string, error) {
 func (s *BadgerStore) ReadVectors(collectionID string) (map[string][]float32, error) {
 	vectors := make(map[string][]float32)
 	prefix := []byte(fmt.Sprintf("%s%s:", embVecPrefix, collectionID))
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			key := item.Key()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
 			embID := string(key[len(prefix):])
-			item.Value(func(val []byte) error {
-				vectors[embID] = bytesToVector(cloneBytes(val))
-				return nil
-			})
+			vectors[embID] = bytesToVector(it.Value())
 		}
 		return nil
 	})
@@ -365,13 +337,10 @@ func (s *BadgerStore) ReadVectors(collectionID string) (map[string][]float32, er
 func (s *BadgerStore) EmbeddingCount(collectionID string) (int, error) {
 	count := 0
 	prefix := []byte(fmt.Sprintf("%s%s:", embPrefix, collectionID))
-	err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-
-		for it.Rewind(); it.Valid(); it.Next() {
+		for ; it.Valid(); it.Next() {
 			count++
 		}
 		return nil
@@ -380,21 +349,16 @@ func (s *BadgerStore) EmbeddingCount(collectionID string) (int, error) {
 }
 
 // deleteFTSEntries removes all FTS inverted index entries for an embedding within the current transaction.
-func deleteFTSEntries(txn *badger.Txn, collectionID, embID string) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(ftsPrefix)
-	it := txn.NewIterator(opts)
+func deleteFTSEntries(tx KVTxn, collectionID, embID string) error {
+	it := tx.NewIterator([]byte(ftsPrefix))
 	defer it.Close()
-
 	suffix := ":" + collectionID + ":" + embID
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		if len(key) > len(ftsPrefix) && hasSuffix(key, suffix) {
 			k := make([]byte, len(key))
 			copy(k, key)
-			if err := txn.Delete(k); err != nil && err != badger.ErrKeyNotFound {
-				return err
-			}
+			tx.Delete(k)
 		}
 	}
 	return nil

@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgraph-io/badger/v4"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -414,13 +413,11 @@ func countMemoryFTSKeys(t *testing.T, s *BadgerStore, term, bucketID, memoryID s
 	t.Helper()
 	var count int
 	prefix := []byte("mem:fts:" + term + ":" + bucketID + ":")
-	if err := s.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		it := txn.NewIterator(opts)
+	if err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator(prefix)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			if strings.HasSuffix(string(it.Item().Key()), ":"+memoryID) {
+		for ; it.Valid(); it.Next() {
+			if strings.HasSuffix(string(it.Key()), ":"+memoryID) {
 				count++
 			}
 		}
