@@ -1,2 +1,5 @@
 # macOS
 .DS_Store
+
+# compiled example binaries (from go build ./examples/...)
+/llm_reflector

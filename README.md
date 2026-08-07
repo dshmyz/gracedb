@@ -401,7 +401,8 @@ db.RebuildIndex("docs")
 ## Examples
 
 ```bash
-go run examples/main.go
+go run examples/main.go              # full API tour
+go run examples/llm_reflector        # wire your own LLM KnowledgeMemoryReflector
 ```
 
 ## Testing
