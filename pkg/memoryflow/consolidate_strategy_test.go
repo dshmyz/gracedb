@@ -224,3 +224,104 @@ func TestMergeMetadata_CustomMetadataMerger(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestGreedySeedClusterer_GroupsBySimilarity(t *testing.T) {
+	var recs []*types.MemoryRecord
+	recs = append(recs, memRec("a1", 0, time.Time{}, time.Time{}, "c"), memRec("a2", 0, time.Time{}, time.Time{}, "c")) // similar (vec1)
+	// Attach vectors manually since memRec doesn't set them.
+	recs[0].Vector = vec1a
+	recs[1].Vector = vec1b
+	// Orthogonal third member.
+	recs = append(recs, memRec("b1", 0, time.Time{}, time.Time{}, "c"))
+	recs[2].Vector = vec2a
+
+	// Force id order a1,a2,b1 and cluster by seed similarity.
+	sortIDs(recs)
+	clusters := GreedySeedClusterer(recs, 0.9, 0)
+	if len(clusters) != 2 {
+		t.Fatalf("expected 2 clusters from greedy seed, got %d", len(clusters))
+	}
+	if len(clusters[0]) != 2 {
+		t.Errorf("first cluster should hold the two vec1 members, got %d members", len(clusters[0]))
+	}
+}
+
+func TestGreedySeedClusterer_MaxClusterSize(t *testing.T) {
+	// Four near-identical vec1 members would all join one cluster; max=2 must
+	// trim it to two.
+	var recs []*types.MemoryRecord
+	for i := 0; i < 4; i++ {
+		r := memRec(string(rune('a'+i)), 0, time.Time{}, time.Time{}, "c")
+		r.Vector = vec1a
+		recs = append(recs, r)
+	}
+	sortIDs(recs)
+	clusters := GreedySeedClusterer(recs, 0.9, 2)
+	if len(clusters) != 2 {
+		t.Fatalf("max=2 with 4 members should yield 2 clusters, got %d", len(clusters))
+	}
+	if len(clusters[0]) != 2 || len(clusters[1]) != 2 {
+		t.Errorf("each cluster should hold exactly 2 members, got %d and %d", len(clusters[0]), len(clusters[1]))
+	}
+}
+
+func TestResolveClusterer_CustomOverrides(t *testing.T) {
+	// Custom clusterer: every record its own cluster.
+	custom := func(recs []*types.MemoryRecord, _ float64) [][]*types.MemoryRecord {
+		out := make([][]*types.MemoryRecord, len(recs))
+		for i := range recs {
+			out[i] = []*types.MemoryRecord{recs[i]}
+		}
+		return out
+	}
+	cl := resolveClusterer(ConsolidateOptions{Clusterer: custom})
+	recs := []*types.MemoryRecord{memRec("x", 0, time.Time{}, time.Time{}, "c"), memRec("y", 0, time.Time{}, time.Time{}, "c")}
+	got := cl(recs, 0.9)
+	if len(got) != 2 {
+		t.Fatalf("custom clusterer should isolate each record, got %d clusters", len(got))
+	}
+}
+
+func TestResolveClusterer_MaxAppliesToCustom(t *testing.T) {
+	// Custom clusterer returning one big cluster; MaxClusterSize must still trim.
+	custom := func(recs []*types.MemoryRecord, _ float64) [][]*types.MemoryRecord {
+		return [][]*types.MemoryRecord{recs}
+	}
+	cl := resolveClusterer(ConsolidateOptions{Clusterer: custom, MaxClusterSize: 2})
+	recs := []*types.MemoryRecord{
+		memRec("a", 0, time.Time{}, time.Time{}, "c"),
+		memRec("b", 0, time.Time{}, time.Time{}, "c"),
+		memRec("c", 0, time.Time{}, time.Time{}, "c"),
+	}
+	got := cl(recs, 0.9)
+	if len(got[0]) != 2 {
+		t.Fatalf("MaxClusterSize=2 should trim custom cluster to 2, got %d", len(got[0]))
+	}
+}
+
+// TestConsolidateMemories_MaxClusterSize integration: a 3-member cluster only
+// consolidates 2, leaving one untouched.
+func TestConsolidateMemories_MaxClusterSize(t *testing.T) {
+	db := newFakeDB()
+	svc := New(db, nil, nil)
+	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "p1", UserID: "u", Namespace: "ns", Content: "one", Vector: vec1a, Importance: 0.9})
+	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "p2", UserID: "u", Namespace: "ns", Content: "two", Vector: vec1b})
+	_, _ = db.SaveMemory(types.MemorySaveRequest{MemoryID: "p3", UserID: "u", Namespace: "ns", Content: "three", Vector: vec1a})
+
+	res, err := svc.ConsolidateMemories(context.Background(), "u", "ns", ConsolidateOptions{
+		SimilarityThreshold: 0.9,
+		MinClusterSize:      2,
+		ReplaceOriginals:    true,
+		MaxClusterSize:      2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Clusters != 1 {
+		t.Errorf("expected 1 cluster, got %d", res.Clusters)
+	}
+	// One main absorbed one sub; the third member stays untouched.
+	if len(db.records) != 2 {
+		t.Errorf("expected 2 survivors with MaxClusterSize=2, got %d", len(db.records))
+	}
+}

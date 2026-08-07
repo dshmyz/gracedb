@@ -241,33 +241,17 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 	}
 	// Deterministic cluster assignment.
 	sort.Slice(items, func(i, j int) bool { return items[i].id < items[j].id })
+	recs := make([]*types.MemoryRecord, 0, len(items))
+	for _, it := range items {
+		recs = append(recs, it.rec)
+	}
 
-	used := make(map[string]bool, len(items))
 	now := time.Now()
 	res := &ConsolidateResult{}
 
-	for i := range items {
-		if used[items[i].id] {
-			continue
-		}
-		seed := items[i]
-		used[seed.id] = true
-
-		// Greedy single-cluster from the seed: absorb every unused memory whose
-		// vector is similar enough to the seed's.
-		cluster := []*types.MemoryRecord{seed.rec}
-		for j := range items {
-			if i == j || used[items[j].id] {
-				continue
-			}
-			cand := items[j]
-			cos := types.CosineSimilarity(seed.rec.Vector, cand.rec.Vector)
-			if float64(cos) >= opts.SimilarityThreshold {
-				cluster = append(cluster, cand.rec)
-				used[cand.id] = true
-			}
-		}
-
+	clusterer := resolveClusterer(opts)
+	clusters := dedupeClusters(clusterer(recs, opts.SimilarityThreshold))
+	for _, cluster := range clusters {
 		if len(cluster) < opts.MinClusterSize {
 			continue // too small to consolidate; members stay as-is
 		}
@@ -342,6 +326,113 @@ func clusterContains(cluster []*types.MemoryRecord, want *types.MemoryRecord) bo
 		}
 	}
 	return false
+}
+
+// sortIDs orders records by ID, ascending — the deterministic input order for
+// the built-in greedy clusterer.
+func sortIDs(recs []*types.MemoryRecord) {
+	sort.SliceStable(recs, func(i, j int) bool { return recs[i].ID < recs[j].ID })
+}
+
+// GreedySeedClusterer partitions records into clusters by greedily absorbing,
+// from each unused seed, every remaining record whose vector is similar enough
+// (cosine >= threshold) to the seed's. The input is sorted by ID first so the
+// partition is deterministic. max caps each cluster's size (0 = unlimited).
+// Records without a vector are skipped.
+func GreedySeedClusterer(recs []*types.MemoryRecord, threshold float64, max int) [][]*types.MemoryRecord {
+	sortIDs(recs)
+
+	vectorized := make([]*types.MemoryRecord, 0, len(recs))
+	for _, r := range recs {
+		if len(r.Vector) == 0 {
+			continue
+		}
+		vectorized = append(vectorized, r)
+	}
+	if len(vectorized) == 0 {
+		return nil
+	}
+
+	used := make([]bool, len(vectorized))
+	var clusters [][]*types.MemoryRecord
+	for i := 0; i < len(vectorized); i++ {
+		if used[i] {
+			continue
+		}
+		seed := vectorized[i]
+		used[i] = true
+		cluster := []*types.MemoryRecord{seed}
+		for j := 0; j < len(vectorized); j++ {
+			if i == j || used[j] {
+				continue
+			}
+			cand := vectorized[j]
+			cos := types.CosineSimilarity(seed.Vector, cand.Vector)
+			if float64(cos) >= threshold {
+				cluster = append(cluster, cand)
+				used[j] = true
+				if max > 0 && len(cluster) >= max {
+					break
+				}
+			}
+		}
+		clusters = append(clusters, cluster)
+	}
+	return clusters
+}
+
+// resolveClusterer maps a ConsolidateOptions to a clustering function. A custom
+// Clusterer overrides the built-in greedy algorithm; MaxClusterSize is applied
+// as a post-pass to whatever clustering function is in effect (so it guards
+// custom clusterers too). A max <= 0 means unlimited.
+func resolveClusterer(opts ConsolidateOptions) func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord {
+	max := opts.MaxClusterSize
+	base := opts.Clusterer
+	applyMax := func(clusters [][]*types.MemoryRecord) [][]*types.MemoryRecord {
+		if max <= 0 {
+			return clusters
+		}
+		for i := range clusters {
+			if len(clusters[i]) > max {
+				clusters[i] = clusters[i][:max]
+			}
+		}
+		return clusters
+	}
+
+	if base != nil {
+		if max <= 0 {
+			return base
+		}
+		return func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord {
+			return applyMax(base(recs, threshold))
+		}
+	}
+	return func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord {
+		return GreedySeedClusterer(recs, threshold, max)
+	}
+}
+
+// dedupeClusters drops duplicate record occurrences across clusters: a record
+// whose ID appears in more than one cluster is kept only in the first cluster
+// that contains it. It also drops empty clusters.
+func dedupeClusters(clusters [][]*types.MemoryRecord) [][]*types.MemoryRecord {
+	seen := make(map[string]bool)
+	var out [][]*types.MemoryRecord
+	for _, cl := range clusters {
+		var kept []*types.MemoryRecord
+		for _, m := range cl {
+			if seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			kept = append(kept, m)
+		}
+		if len(kept) > 0 {
+			out = append(out, kept)
+		}
+	}
+	return out
 }
 
 // mergeContentsWith concatenates the main memory's content with each sub-memory's
