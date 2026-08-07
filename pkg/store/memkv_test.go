@@ -32,6 +32,12 @@ func runKVContract(t *testing.T, name string, kv KVBackend) {
 	t.Run(name+"/snapshot", func(t *testing.T) {
 		kvContractSnapshot(t, kv)
 	})
+	t.Run(name+"/delete-noop", func(t *testing.T) {
+		kvContractDeleteNoop(t, kv)
+	})
+	t.Run(name+"/seek", func(t *testing.T) {
+		kvContractSeek(t, kv)
+	})
 }
 
 func TestKVContract_badger(t *testing.T) {
@@ -358,5 +364,112 @@ func kvContractSnapshot(t *testing.T, kv KVBackend) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// kvContractDeleteNoop verifies contract #6: deleting a key that does not exist
+// is a no-op (no error), and a subsequent Get of that key still reports
+// ErrKVNotFound. Both engines must agree.
+func kvContractDeleteNoop(t *testing.T, kv KVBackend) {
+	// Delete a never-written key → must not error.
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte("ghost"))
+	}); err != nil {
+		t.Fatalf("deleting absent key must be a no-op, got %v", err)
+	}
+
+	// Write one key, delete it, delete again → still no error on the second delete.
+	if err := kv.Update(func(tx KVTxn) error {
+		if e := tx.Set([]byte("gone"), []byte("x")); e != nil {
+			return e
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte("gone"))
+	}); err != nil {
+		t.Fatalf("first delete of present key failed: %v", err)
+	}
+	if err := kv.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte("gone"))
+	}); err != nil {
+		t.Fatalf("second delete of absent key must be a no-op, got %v", err)
+	}
+
+	// Get after delete → ErrKVNotFound.
+	if err := kv.View(func(tx KVTxn) error {
+		_, e := tx.Get([]byte("gone"))
+		return e
+	}); !errors.Is(err, ErrKVNotFound) {
+		t.Fatalf("want ErrKVNotFound after double delete, got %v", err)
+	}
+}
+
+// kvContractSeek verifies contract #1's "position at first >= start": NewIterator
+// treats start as both the scope prefix AND the seek anchor. It must (a) begin at
+// the first key >= start that has start as a prefix (start need not be an actual
+// stored key), and (b) exclude a sibling that shares a leading byte run with the
+// prefix but is NOT itself prefixed by start. Both engines must position
+// identically.
+func kvContractSeek(t *testing.T, kv KVBackend) {
+	keys := []string{
+		"foo:aaa", "foo:bbb", "foo:ccc", // same foo: family
+		"fooZ:zzz", // shares the "foo" run but is NOT prefixed by "foo:" → outside
+		"bar:1",    // disjoint family
+	}
+	if err := kv.Update(func(tx KVTxn) error {
+		for _, k := range keys {
+			if e := tx.Set([]byte(k), []byte("v")); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Full family: start "foo:" yields every foo:* key in order, excluding the
+	//    sibling "fooZ:" that shares the "foo" run but not the "foo:" prefix.
+	var got []string
+	if err := kv.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("foo:"))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			got = append(got, string(it.Key()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"foo:aaa", "foo:bbb", "foo:ccc"}
+	requireKeys(t, got, want)
+
+	// 2) Mid-family seek anchor: start "foo:a" is not a stored key; the iterator
+	//    must land at the first key >= "foo:a" prefixed by it, i.e. foo:aaa.
+	got = got[:0]
+	if err := kv.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("foo:a"))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			got = append(got, string(it.Key()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requireKeys(t, got, []string{"foo:aaa"})
+}
+
+func requireKeys(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("scan = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scan = %v, want %v", got, want)
+		}
 	}
 }
