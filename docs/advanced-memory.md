@@ -126,7 +126,9 @@ resp, _ := db.SearchMemory(types.MemorySearchRequest{
 
 ## 4. 记忆提炼 / 合并 + 回溯
 
-把相似记忆合并成一条"主记忆"，减少冗余。合并依据**向量余弦相似度**与**强度**（强度最高的为主记忆）。
+把相似记忆合并成一条"主记忆"，减少冗余。合并依据**向量余弦相似度**与**强度**（默认强度最高的为主记忆）。所有主记忆选择、内容/元数据合并、聚类、自动触发四类策略均可参数化，保持原有默认行为不变（**向后兼容**，传零值即默认）。
+
+### 4.1 基本用法（默认行为）
 
 ```go
 res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.ConsolidateOptions{
@@ -136,6 +138,94 @@ res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.Consolida
 })
 // res.Clusters / res.Merged / res.Removed
 ```
+
+### 4.2 主记忆选择策略（`MainBy`）
+
+控制"哪条当主记忆"。取值：`strength`（默认，混合强度）/ `importance`（重要性）/ `recency`（更新更近）/ `oldest`（创建更早）/ `newest`（创建更新）/ `custom`（自定义选择器）。
+
+```go
+// 按重要性选主记忆
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    ReplaceOriginals: true, MainBy: "importance",
+})
+
+// 自定义：选内容最短的当主记忆
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    MainBy: "custom",
+    MainSelector: func(cluster []*types.MemoryRecord, now time.Time) *types.MemoryRecord {
+        var best *types.MemoryRecord
+        for _, m := range cluster {
+            if best == nil || len(m.Content) < len(best.Content) { best = m }
+        }
+        return best
+    },
+})
+```
+
+未知的 `MainBy` 自动回退到 `strength`；所有内置选择器在强度并列时用记忆 ID 作确定性决胜。
+
+### 4.3 内容与元数据合并策略
+
+```go
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    Deduplicate:  boolPtr(true),  // 去重（默认 true）；false 保留重复片段
+    MergeSeparator: "\n",         // 片段分隔符（默认 " | "）
+    ContentMerger: func(main string, subs []string) string { // 完全自定义内容合并
+        return main + " => " + strings.Join(subs, " + ")
+    },
+    MetadataMerger: func(main, subs []*types.MemoryRecord) map[string]any { // 完全自定义元数据合并
+        out := map[string]any{}
+        for _, m := range append([]*types.MemoryRecord{main[0]}, subs...) {
+            for k, v := range m.Metadata { out[k] = v }
+        }
+        return out
+    },
+})
+```
+
+默认行为：内容以 `" | "` 拼接并去重；元数据主记忆优先、被子记忆覆盖 `consolidated: true` 标记。
+
+### 4.4 聚类与分簇策略
+
+```go
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    MaxClusterSize: 2, // 每簇最多合并 2 条，超出留下独立（默认 0=不限）
+    Clusterer: func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord {
+        // 自定义分簇器；MaxClusterSize 仍会作为后处理裁剪
+        return [][]*types.MemoryRecord{recs}
+    },
+})
+```
+
+默认贪心种子聚类基于向量余弦相似度；自定义 `Clusterer` 时 `MaxClusterSize` 仍生效。
+
+### 4.5 自动触发机制
+
+通过 `WithConsolidation` 把默认合并配置注入 `Service`，并开启自动触发：写入（ingest/diary/close）事件到达阈值时自动合并，无需手动调用。
+
+```go
+svc := memoryflow.New(db, planner, extractor,
+    memoryflow.WithConsolidation(memoryflow.ConsolidateOptions{
+        SimilarityThreshold: 0.9, MinClusterSize: 2, ReplaceOriginals: true,
+        Trigger: memoryflow.AutoTrigger{
+            Enabled:  true,
+            On:       []string{"ingest"}, // 触发事件；空 + AfterWrites>0 = 纯计数模式
+            AfterWrites: 10,              // 累计写满 10 次后触发
+        },
+    }),
+)
+// 之后 IngestTranscript / AddDiaryEntry / CloseSession 会自动触发合并
+```
+
+自动触发语义：
+- `Enabled: false`（默认）→ 永不自动合并。
+- `On: []string{"ingest","diary","close"}` 指定事件；写满 `AfterWrites` 次或事件命中即触发。
+- 同一 `scope:namespace` 桶在 `1 分钟` 内不重复合并（节流），避免写突发触发全量合并。
+- 自动合并失败被吞掉，不影响主写入路径（尽力而为）。
 
 **合并后保留的双向链接**（重要）：
 - 主记忆记录 `merged_from: [subID...]`（来源可追溯，即使硬删子记忆）。

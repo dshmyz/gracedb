@@ -125,7 +125,9 @@ resp, _ := db.SearchMemory(types.MemorySearchRequest{
 
 ## 4. Memory consolidation + trace-back
 
-Merge similar memories into one "main memory" to cut redundancy. Merging keys on **cosine similarity** and **strength** (highest-strength becomes the main memory).
+Merge similar memories into one "main memory" to cut redundancy. Merging keys on **cosine similarity** and **strength** (default: highest-strength becomes the main memory). All four strategy families — main-memory selection, content/metadata merge, clustering, and auto-trigger — are parameterizable, with the original defaults preserved (**backward compatible**: pass zero values for defaults).
+
+### 4.1 Basic use (defaults)
 
 ```go
 res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.ConsolidateOptions{
@@ -135,6 +137,94 @@ res, err := svc.ConsolidateMemories(ctx, "user-1", "notes", memoryflow.Consolida
 })
 // res.Clusters / res.Merged / res.Removed
 ```
+
+### 4.2 Main-memory selection strategy (`MainBy`)
+
+Controls which member becomes the main memory. Values: `strength` (default, blended strength) / `importance` / `recency` (most recently updated) / `oldest` (earliest created) / `newest` (most recently created) / `custom` (custom selector).
+
+```go
+// Pick the main memory by importance
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    ReplaceOriginals: true, MainBy: "importance",
+})
+
+// Custom: pick the shortest-content member as main
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    MainBy: "custom",
+    MainSelector: func(cluster []*types.MemoryRecord, now time.Time) *types.MemoryRecord {
+        var best *types.MemoryRecord
+        for _, m := range cluster {
+            if best == nil || len(m.Content) < len(best.Content) { best = m }
+        }
+        return best
+    },
+})
+```
+
+An unknown `MainBy` falls back to `strength`; all built-in selectors break strength ties deterministically by memory ID.
+
+### 4.3 Content & metadata merge strategy
+
+```go
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    Deduplicate:  boolPtr(true),  // dedupe (default true); false keeps duplicate fragments
+    MergeSeparator: "\n",         // fragment separator (default " | ")
+    ContentMerger: func(main string, subs []string) string { // fully custom content merge
+        return main + " => " + strings.Join(subs, " + ")
+    },
+    MetadataMerger: func(main, subs []*types.MemoryRecord) map[string]any { // fully custom metadata merge
+        out := map[string]any{}
+        for _, m := range append([]*types.MemoryRecord{main[0]}, subs...) {
+            for k, v := range m.Metadata { out[k] = v }
+        }
+        return out
+    },
+})
+```
+
+Defaults: content joined with `" | "` and deduped; metadata is main-wins, sub-memories overwrite, plus a `consolidated: true` marker.
+
+### 4.4 Clustering / partitioning strategy
+
+```go
+res, _ := svc.ConsolidateMemories(ctx, "u", "ns", memoryflow.ConsolidateOptions{
+    SimilarityThreshold: 0.8, MinClusterSize: 2,
+    MaxClusterSize: 2, // merge at most 2 per cluster; leftover stays standalone (default 0=unlimited)
+    Clusterer: func(recs []*types.MemoryRecord, threshold float64) [][]*types.MemoryRecord {
+        // custom clusterer; MaxClusterSize still applies as a post-pass
+        return [][]*types.MemoryRecord{recs}
+    },
+})
+```
+
+The default greedy seed clusterer keys on vector cosine similarity; `MaxClusterSize` still applies to a custom `Clusterer`.
+
+### 4.5 Auto-trigger mechanism
+
+Inject a default consolidation config into the `Service` via `WithConsolidation` and enable auto-trigger: writes (ingest/diary/close events) auto-consolidate when a threshold is reached, no manual call needed.
+
+```go
+svc := memoryflow.New(db, planner, extractor,
+    memoryflow.WithConsolidation(memoryflow.ConsolidateOptions{
+        SimilarityThreshold: 0.9, MinClusterSize: 2, ReplaceOriginals: true,
+        Trigger: memoryflow.AutoTrigger{
+            Enabled:  true,
+            On:       []string{"ingest"}, // trigger events; empty + AfterWrites>0 = count-only mode
+            AfterWrites: 10,              // trigger after 10 accumulated writes
+        },
+    }),
+)
+// IngestTranscript / AddDiaryEntry / CloseSession now auto-trigger consolidation
+```
+
+Auto-trigger semantics:
+- `Enabled: false` (default) → never auto-consolidate.
+- `On: []string{"ingest","diary","close"}` names events; fires when `AfterWrites` writes accumulate or an event hits.
+- The same `scope:namespace` bucket won't re-consolidate within `1 minute` (throttle), so write bursts don't trigger a full cluster+merge each time.
+- Auto-consolidation failures are swallowed and never affect the main write path (best-effort).
 
 **Bidirectional links preserved after merge** (important):
 - Main memory records `merged_from: [subID...]` (lineage stays traceable even after hard-deleting subs).
