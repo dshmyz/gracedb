@@ -1,5 +1,5 @@
 // Package rdf provides RDF triple store, SPARQL SELECT/ASK, RDFS inference,
-// and SHACL-lite validation on top of Badger.
+// and SHACL-lite validation on top of a KVBackend.
 package rdf
 
 import (
@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dgraph-io/badger/v4"
+	"github.com/dshmyz/gracedb/pkg/store"
 )
 
 const (
@@ -80,16 +80,16 @@ func NewLangLiteral(v, lang string) Term {
 	return Term{Kind: TermLiteral, Value: v, Language: lang}
 }
 
-// Store is an RDF triple store on Badger.
+// Store is an RDF triple store on a KVBackend.
 type Store struct {
-	db     *badger.DB
+	kv         store.KVBackend
 	namespaces map[string]string
 }
 
 // NewStore creates an RDF store.
-func NewStore(db *badger.DB) *Store {
+func NewStore(kv store.KVBackend) *Store {
 	s := &Store{
-		db:         db,
+		kv:         kv,
 		namespaces: make(map[string]string),
 	}
 	// Register builtin namespaces.
@@ -108,26 +108,26 @@ func (s *Store) UpsertTriple(t *Triple) error {
 		t.ID = hashTriple(t)
 	}
 
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.kv.Update(func(tx store.KVTxn) error {
 		data, err := json.Marshal(t)
 		if err != nil {
 			return err
 		}
 
 		key := []byte(triplePrefix + t.ID)
-		if err := txn.Set(key, data); err != nil {
+		if err := tx.Set(key, data); err != nil {
 			return err
 		}
 
 		// Indexes for fast lookup.
 		if t.Subject.Kind == TermIRI {
-			_ = txn.Set([]byte(subjIndex+t.Subject.Value+":"+t.ID), nil)
+			_ = tx.Set([]byte(subjIndex+t.Subject.Value+":"+t.ID), nil)
 		}
 		if t.Predicate.Kind == TermIRI {
-			_ = txn.Set([]byte(predIndex+t.Predicate.Value+":"+t.ID), nil)
+			_ = tx.Set([]byte(predIndex+t.Predicate.Value+":"+t.ID), nil)
 		}
 		if t.Object.Kind == TermIRI || t.Object.Kind == TermLiteral {
-			_ = txn.Set([]byte(objIndex+termKey(t.Object)+":"+t.ID), nil)
+			_ = tx.Set([]byte(objIndex+termKey(t.Object)+":"+t.ID), nil)
 		}
 		return nil
 	})
@@ -135,32 +135,29 @@ func (s *Store) UpsertTriple(t *Triple) error {
 
 // DeleteTriple removes a triple by ID.
 func (s *Store) DeleteTriple(id string) error {
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.kv.Update(func(tx store.KVTxn) error {
 		key := []byte(triplePrefix + id)
-		item, err := txn.Get(key)
+		val, err := tx.Get(key)
 		if err != nil {
 			return err
 		}
 		var t Triple
-		err = item.Value(func(val []byte) error {
-			return json.Unmarshal(val, &t)
-		})
-		if err != nil {
+		if err := json.Unmarshal(val, &t); err != nil {
 			return err
 		}
 
-		if err := txn.Delete(key); err != nil {
+		if err := tx.Delete(key); err != nil {
 			return err
 		}
 		// Delete indexes.
 		if t.Subject.Kind == TermIRI {
-			_ = txn.Delete([]byte(subjIndex + t.Subject.Value + ":" + id))
+			_ = tx.Delete([]byte(subjIndex + t.Subject.Value + ":" + id))
 		}
 		if t.Predicate.Kind == TermIRI {
-			_ = txn.Delete([]byte(predIndex + t.Predicate.Value + ":" + id))
+			_ = tx.Delete([]byte(predIndex + t.Predicate.Value + ":" + id))
 		}
 		if t.Object.Kind == TermIRI || t.Object.Kind == TermLiteral {
-			_ = txn.Delete([]byte(objIndex + termKey(t.Object) + ":" + id))
+			_ = tx.Delete([]byte(objIndex + termKey(t.Object) + ":" + id))
 		}
 		return nil
 	})
@@ -170,40 +167,32 @@ func (s *Store) DeleteTriple(id string) error {
 func (s *Store) Query(pattern TriplePattern) ([]Triple, error) {
 	var results []Triple
 
-	err := s.db.View(func(txn *badger.Txn) error {
+	err := s.kv.View(func(tx store.KVTxn) error {
 		// Determine best index to use.
 		if pattern.Subject != nil && pattern.Subject.Kind == TermIRI {
 			prefix := subjIndex + pattern.Subject.Value + ":"
-			return s.scanIndex(txn, prefix, pattern, &results)
+			return s.scanIndex(tx, prefix, pattern, &results)
 		}
 		if pattern.Predicate != nil && pattern.Predicate.Kind == TermIRI {
 			prefix := predIndex + pattern.Predicate.Value + ":"
-			return s.scanIndex(txn, prefix, pattern, &results)
+			return s.scanIndex(tx, prefix, pattern, &results)
 		}
 		if pattern.Object != nil {
 			prefix := objIndex + termKey(*pattern.Object) + ":"
-			return s.scanIndex(txn, prefix, pattern, &results)
+			return s.scanIndex(tx, prefix, pattern, &results)
 		}
 
 		// Full scan.
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(triplePrefix)
-		it := txn.NewIterator(opts)
+		it := tx.NewIterator([]byte(triplePrefix))
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			item := it.Item()
-			err := item.Value(func(val []byte) error {
-				var t Triple
-				if err := json.Unmarshal(val, &t); err != nil {
-					return err
-				}
-				if matchesPattern(t, pattern) {
-					results = append(results, t)
-				}
-				return nil
-			})
-			if err != nil {
+		for ; it.Valid(); it.Next() {
+			val := it.Value()
+			var t Triple
+			if err := json.Unmarshal(val, &t); err != nil {
 				return err
+			}
+			if matchesPattern(t, pattern) {
+				results = append(results, t)
 			}
 			if pattern.Limit > 0 && len(results) >= pattern.Limit {
 				break
@@ -314,12 +303,10 @@ func (s *Store) ExpandPrefix(prefixed string) string {
 // Count returns the number of triples.
 func (s *Store) Count() (int, error) {
 	count := 0
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte(triplePrefix)
-		it := txn.NewIterator(opts)
+	err := s.kv.View(func(tx store.KVTxn) error {
+		it := tx.NewIterator([]byte(triplePrefix))
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		for ; it.Valid(); it.Next() {
 			count++
 		}
 		return nil
@@ -362,32 +349,24 @@ func (s *Store) ExportNTriples() (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-func (s *Store) scanIndex(txn *badger.Txn, prefix string, pattern TriplePattern, results *[]Triple) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = []byte(prefix)
-	it := txn.NewIterator(opts)
+func (s *Store) scanIndex(tx store.KVTxn, prefix string, pattern TriplePattern, results *[]Triple) error {
+	it := tx.NewIterator([]byte(prefix))
 	defer it.Close()
 
-	for it.Rewind(); it.Valid(); it.Next() {
-		key := it.Item().Key()
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
 		id := string(key[len(prefix):])
 
-		item, err := txn.Get([]byte(triplePrefix + id))
+		val, err := tx.Get([]byte(triplePrefix + id))
 		if err != nil {
 			continue
 		}
-		err = item.Value(func(val []byte) error {
-			var t Triple
-			if err := json.Unmarshal(val, &t); err != nil {
-				return err
-			}
-			if matchesPattern(t, pattern) {
-				*results = append(*results, t)
-			}
-			return nil
-		})
-		if err != nil {
+		var t Triple
+		if err := json.Unmarshal(val, &t); err != nil {
 			return err
+		}
+		if matchesPattern(t, pattern) {
+			*results = append(*results, t)
 		}
 		if pattern.Limit > 0 && len(*results) >= pattern.Limit {
 			break

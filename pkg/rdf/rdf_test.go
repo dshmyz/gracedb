@@ -4,7 +4,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4"
+	"github.com/dshmyz/gracedb/pkg/store"
+	"github.com/dshmyz/gracedb/pkg/types"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -14,13 +15,13 @@ func newTestStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 
-	db, err := badger.Open(badger.DefaultOptions(dir))
+	st, err := store.New(&types.Config{Path: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { st.Close() })
 
-	return NewStore(db)
+	return NewStore(st.KV())
 }
 
 func TestUpsertAndQuery(t *testing.T) {

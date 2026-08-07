@@ -101,7 +101,7 @@ func Open(path string, opts ...Option) (*DB, error) {
 		store_:   s,
 		embedder: cfg.Embedder,
 		graph_:   graph.NewGraphStore(s.KV()),
-		rdf_:     rdf.NewStore(s.DB()),
+		rdf_:     rdf.NewStore(s.KV()),
 	}
 
 	// Start background memory cleanup.
