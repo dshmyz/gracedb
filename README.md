@@ -8,11 +8,13 @@ gracedb is a Go embedded AI memory and knowledge graph database built on a plugg
 
 ## Maturity
 
-gracedb is an early-stage embedded AI database. The core storage, vector search,
-FTS, semantic memory, graph, RDF, and MCP surfaces are implemented and covered by
-Go tests, but several advanced AI workflows are still simplified or
-caller-extended. Treat the project as suitable for local applications,
-experiments, and controlled internal use before hardening it for production.
+gracedb's core engine is mature: the storage, vector search, FTS, semantic
+memory, graph, RDF, and MCP surfaces are implemented and covered by nearly ten
+thousand lines of Go tests and benchmarks. The advanced AI workflows built on
+top are still simplified or caller-extended, and the whole system has not yet
+been validated under production load. Treat the project as suitable for local
+applications, experiments, and controlled internal use before hardening it for
+production.
 
 ### Stable Core
 
