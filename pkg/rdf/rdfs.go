@@ -2,13 +2,13 @@ package rdf
 
 // RDFS constants.
 const (
-	RDFType         = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
-	RDFSClass       = "http://www.w3.org/2000/01/rdf-schema#Class"
-	RDFSSubClassOf  = "http://www.w3.org/2000/01/rdf-schema#subClassOf"
-	RDFSLabel       = "http://www.w3.org/2000/01/rdf-schema#label"
-	RDFSSubPropOf   = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf"
-	RDFSDomain      = "http://www.w3.org/2000/01/rdf-schema#domain"
-	RDFSRange       = "http://www.w3.org/2000/01/rdf-schema#range"
+	RDFType        = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+	RDFSClass      = "http://www.w3.org/2000/01/rdf-schema#Class"
+	RDFSSubClassOf = "http://www.w3.org/2000/01/rdf-schema#subClassOf"
+	RDFSLabel      = "http://www.w3.org/2000/01/rdf-schema#label"
+	RDFSSubPropOf  = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf"
+	RDFSDomain     = "http://www.w3.org/2000/01/rdf-schema#domain"
+	RDFSRange      = "http://www.w3.org/2000/01/rdf-schema#range"
 )
 
 // RDFSInferencer performs RDFS-lite materialized inference.
@@ -117,10 +117,10 @@ func (inf *RDFSInferencer) inferSubClassTransitivity() (int, error) {
 				// e1.child subClassOf e1.parent (=e2.child) subClassOf e2.parent
 				// => infer e1.child subClassOf e2.parent
 				newTriple := &Triple{
-					Subject:  NewIRI(e1.child),
+					Subject:   NewIRI(e1.child),
 					Predicate: NewIRI(RDFSSubClassOf),
-					Object:   NewIRI(e2.parent),
-					Inferred: true,
+					Object:    NewIRI(e2.parent),
+					Inferred:  true,
 				}
 				if !inf.exists(newTriple) {
 					if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -155,10 +155,10 @@ func (inf *RDFSInferencer) inferTypePropagation() (int, error) {
 			if tt.Object.Value == st.Subject.Value && tt.Subject.Value != st.Object.Value {
 				// X type A, A subClassOf B => X type B
 				newTriple := &Triple{
-					Subject:  tt.Subject,
+					Subject:   tt.Subject,
 					Predicate: NewIRI(RDFType),
-					Object:   st.Object,
-					Inferred: true,
+					Object:    st.Object,
+					Inferred:  true,
 				}
 				if !inf.exists(newTriple) {
 					if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -184,10 +184,10 @@ func (inf *RDFSInferencer) inferSubPropertyTransitivity() (int, error) {
 		for _, e2 := range subPropTriples {
 			if e1.Object.Value == e2.Subject.Value && e1.Subject.Value != e2.Object.Value {
 				newTriple := &Triple{
-					Subject:  e1.Subject,
+					Subject:   e1.Subject,
 					Predicate: NewIRI(RDFSSubPropOf),
-					Object:   e2.Object,
-					Inferred: true,
+					Object:    e2.Object,
+					Inferred:  true,
 				}
 				if !inf.exists(newTriple) {
 					if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -218,10 +218,10 @@ func (inf *RDFSInferencer) inferPropertyTypePropagation() (int, error) {
 		}
 		for _, dt := range dataTriples {
 			newTriple := &Triple{
-				Subject:  dt.Subject,
+				Subject:   dt.Subject,
 				Predicate: sp.Object,
-				Object:   dt.Object,
-				Inferred: true,
+				Object:    dt.Object,
+				Inferred:  true,
 			}
 			if !inf.exists(newTriple) {
 				if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -252,10 +252,10 @@ func (inf *RDFSInferencer) inferDomain() (int, error) {
 		for _, xt := range dataTriples {
 			// Infer: X type D
 			newTriple := &Triple{
-				Subject:  xt.Subject,
+				Subject:   xt.Subject,
 				Predicate: NewIRI(RDFType),
-				Object:   dt.Object,
-				Inferred: true,
+				Object:    dt.Object,
+				Inferred:  true,
 			}
 			if !inf.exists(newTriple) {
 				if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -285,10 +285,10 @@ func (inf *RDFSInferencer) inferRange() (int, error) {
 		for _, xt := range dataTriples {
 			// Infer: Y type R
 			newTriple := &Triple{
-				Subject:  xt.Object,
+				Subject:   xt.Object,
 				Predicate: NewIRI(RDFType),
-				Object:   rt.Object,
-				Inferred: true,
+				Object:    rt.Object,
+				Inferred:  true,
 			}
 			if !inf.exists(newTriple) {
 				if err := inf.store.UpsertTriple(newTriple); err != nil {
@@ -303,9 +303,9 @@ func (inf *RDFSInferencer) inferRange() (int, error) {
 
 func (inf *RDFSInferencer) exists(t *Triple) bool {
 	pattern := TriplePattern{
-		Subject:  &t.Subject,
+		Subject:   &t.Subject,
 		Predicate: &t.Predicate,
-		Object:   &t.Object,
+		Object:    &t.Object,
 	}
 	results, err := inf.store.Query(pattern)
 	if err != nil {

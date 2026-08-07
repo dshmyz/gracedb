@@ -29,7 +29,7 @@ OpenTelemetry hooks.
 |------|---------------|
 | LLM-driven entity extraction | Built-in extraction is heuristic; callers can inject LLM extractors. |
 | LLM Reflect | Built-in reflection is rule-based; callers can inject LLM reflectors. |
-| SPARQL | Supports a simplified SELECT/ASK subset. |
+| SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, and LIMIT; full SPARQL 1.1 (UNION, OPTIONAL, aggregates) is not yet supported. |
 | GraphRAG workflows | Useful pipeline primitives, not a full managed RAG product. |
 | Index recovery | Stored vectors are durable and searchable after reopen; production deployments should still add crash/recovery validation for their workload. |
 
@@ -236,6 +236,10 @@ rdf.UpsertTriple(&rdf.Triple{
 
 // SPARQL query
 results, _ := rdf.SPARQLSelect(`SELECT ?s ?p ?o WHERE { ?s ?p ?o . }`)
+
+// Solution modifiers: FILTER, ORDER BY, LIMIT
+top, _ := rdf.SPARQLSelect(
+    `SELECT ?person ?name WHERE { ?person <http://schema.org/name> ?name FILTER(?name >= "A") } ORDER BY DESC(?name) LIMIT 3`)
 
 // ASK query
 exists, _ := rdf.SPARQLAsk(`ASK WHERE { <http://example.org/person/1> ?p ?o . }`)

@@ -394,10 +394,16 @@ RDF 存储通过 `db.RDF()` 访问。
 
 ### `(*rdf.Store).SPARQLSelect(query string) ([]map[string]rdf.Term, error)`
 
-简化 SPARQL SELECT 查询。
+简化 SPARQL SELECT 查询。支持可选解决方案修饰符 `FILTER(<var> <op> <值>)`
+（`=` `!=` `<` `<=` `>` `>=`）、`ORDER BY <var>` / `ORDER BY DESC(<var>)` 与
+`LIMIT <n>`。
 
 ```go
 results, _ := store.SPARQLSelect(`SELECT ?s ?p ?o WHERE { ?s ?p ?o . }`)
+
+// FILTER + ORDER BY DESC + LIMIT 组合
+top, _ := store.SPARQLSelect(
+    `SELECT ?p ?n WHERE { ?p <http://schema.org/name> ?n FILTER(?n >= "B") } ORDER BY DESC(?n) LIMIT 2`)
 ```
 
 ### `(*rdf.Store).SPARQLAsk(query string) (bool, error)`

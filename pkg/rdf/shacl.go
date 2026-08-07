@@ -22,10 +22,10 @@ const (
 
 // ValidationReport is the output of SHACL validation.
 type ValidationReport struct {
-	Conforms       bool               `json:"conforms"`
-	Violations     []ValidationResult `json:"violations"`
-	CheckedShapes  int                `json:"checked_shapes"`
-	CheckedNodes   int                `json:"checked_nodes"`
+	Conforms      bool               `json:"conforms"`
+	Violations    []ValidationResult `json:"violations"`
+	CheckedShapes int                `json:"checked_shapes"`
+	CheckedNodes  int                `json:"checked_nodes"`
 }
 
 // ValidationResult is a single violation.
@@ -93,7 +93,7 @@ func (v *SHACLValidator) validateShape(shapeID string, report *ValidationReport)
 
 	// Find property constraints for this shape.
 	propPattern := TriplePattern{
-		Subject: &Term{Kind: TermIRI, Value: shapeID},
+		Subject:   &Term{Kind: TermIRI, Value: shapeID},
 		Predicate: &Term{Kind: TermIRI, Value: SHACLProperty},
 	}
 	props, err := v.store.Query(propPattern)

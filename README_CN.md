@@ -16,7 +16,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 |------|----------|
 | LLM 驱动实体提取 | 内置为规则/启发式实现，调用方可注入 LLM extractor。 |
 | LLM Reflect | 内置为规则版，调用方可注入 LLM reflector。 |
-| SPARQL | 支持简化的 SELECT/ASK 子集。 |
+| SPARQL | SELECT/ASK 支持 FILTER（比较）、ORDER BY 与 LIMIT；尚不支持完整 SPARQL 1.1（UNION、OPTIONAL、聚合等）。 |
 | GraphRAG 工作流 | 提供可组合流水线原语，不是完整托管 RAG 产品。 |
 | 索引恢复 | 向量持久化后重启可检索；生产场景仍建议按负载补充崩溃/恢复验证。 |
 
@@ -205,6 +205,10 @@ rdf.UpsertTriple(&rdf.Triple{
 })
 
 results, _ := rdf.SPARQLSelect(`SELECT ?s ?p ?o WHERE { ?s ?p ?o . }`)
+
+// 解决方案修饰符：FILTER、ORDER BY、LIMIT
+top, _ := rdf.SPARQLSelect(
+    `SELECT ?person ?name WHERE { ?person <http://schema.org/name> ?name FILTER(?name >= "A") } ORDER BY DESC(?name) LIMIT 3`)
 ```
 
 ### Ontology 管理

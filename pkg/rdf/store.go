@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/dshmyz/gracedb/pkg/store"
@@ -227,7 +228,7 @@ func (s *Store) Query(pattern TriplePattern) ([]Triple, error) {
 
 // SPARQLSelect executes a simplified SPARQL SELECT.
 func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
-	patterns, variables, err := parseSimplifiedSPARQL(query)
+	patterns, variables, mods, err := parseSimplifiedSPARQL(query)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +294,95 @@ func (s *Store) SPARQLSelect(query string) ([]map[string]Term, error) {
 		}
 	}
 
+	// Apply solution modifiers: FILTER, then ORDER BY, then LIMIT.
+	if mods.FilterVal != nil && mods.FilterVar != "" {
+		filtered := bindings[:0]
+		for _, b := range bindings {
+			if t, ok := b[mods.FilterVar]; ok && evalFilter(t, mods.FilterOp, *mods.FilterVal) {
+				filtered = append(filtered, b)
+			}
+		}
+		bindings = filtered
+	}
+	if mods.OrderVar != "" {
+		bindings = sortBindings(bindings, mods.OrderVar, mods.OrderDesc)
+	}
+	if mods.Limit > 0 && len(bindings) > mods.Limit {
+		bindings = bindings[:mods.Limit]
+	}
+
 	return bindings, nil
+}
+
+// evalFilter evaluates a single comparison between a bound term and a filter
+// value. Numeric terms compare numerically when both sides parse as numbers;
+// otherwise they compare as strings.
+func evalFilter(got Term, op string, want Term) bool {
+	cmp := compareTerms(got, want)
+	switch op {
+	case "=":
+		return cmp == 0
+	case "!=":
+		return cmp != 0
+	case "<":
+		return cmp < 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case ">=":
+		return cmp >= 0
+	}
+	return false
+}
+
+// compareTerms returns -1, 0 or 1 comparing two terms. When both values parse
+// as numbers they compare numerically; otherwise they compare as strings.
+func compareTerms(a, b Term) int {
+	af, aok := parseFloat(a.Value)
+	bf, bok := parseFloat(b.Value)
+	if aok && bok {
+		switch {
+		case af < bf:
+			return -1
+		case af > bf:
+			return 1
+		default:
+			return 0
+		}
+	}
+	return strings.Compare(a.Value, b.Value)
+}
+
+// parseFloat parses a value as a float64 if it looks numeric.
+func parseFloat(v string) (float64, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+// sortBindings orders bindings by the value of a bound variable, ascending or
+// descending.
+func sortBindings(bindings []map[string]Term, varName string, desc bool) []map[string]Term {
+	sort.SliceStable(bindings, func(i, j int) bool {
+		ti, iok := bindings[i][varName]
+		tj, jok := bindings[j][varName]
+		if !iok || !jok {
+			return false
+		}
+		cmp := compareTerms(ti, tj)
+		if desc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+	return bindings
 }
 
 // SPARQLAsk executes a simplified SPARQL ASK query.
