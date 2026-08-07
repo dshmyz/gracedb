@@ -163,6 +163,28 @@ func (s *Store) DeleteTriple(id string) error {
 	})
 }
 
+// GetTriple fetches a single triple by its ID. Returns an error when the ID
+// does not exist.
+func (s *Store) GetTriple(id string) (*Triple, error) {
+	var out *Triple
+	err := s.kv.View(func(tx store.KVTxn) error {
+		val, err := tx.Get([]byte(triplePrefix + id))
+		if err != nil {
+			return err
+		}
+		var t Triple
+		if err := json.Unmarshal(val, &t); err != nil {
+			return err
+		}
+		out = &t
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Query returns triples matching a pattern.
 func (s *Store) Query(pattern TriplePattern) ([]Triple, error) {
 	var results []Triple
