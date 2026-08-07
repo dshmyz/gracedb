@@ -113,6 +113,19 @@ type Config struct {
 	// graph, rdf, vector and memory layers run unchanged on any KVBackend
 	// implementation (e.g. a pure in-memory engine). Empty keeps the default.
 	KVBackend KVBackend
+	// MCPCaps, when non-nil, selects which MCP capability clusters the
+	// db.MCPServer() facade advertises. A nil value means all capabilities are
+	// enabled (the default). Each bool defaults to true when nil.
+	MCPCaps *MCPServerCapabilities
+}
+
+// MCPServerCapabilities selects which MCP capability clusters gracedb's
+// server exposes. It is a plain data carrier (no mcp import) so pkg/types
+// stays dependency-free; db.MCPServer() maps it onto the mcp.Server toggles.
+type MCPServerCapabilities struct {
+	Tools     bool
+	Resources bool
+	Prompts   bool
 }
 
 // HNSWConfig holds HNSW index parameters.

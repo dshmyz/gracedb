@@ -186,6 +186,55 @@ func TestServer_ResourceReadNotFound(t *testing.T) {
 	}
 }
 
+// TestServer_ResourceTemplateRead verifies that a concrete resource URI is
+// resolved against a registered template URI like "gracedb://memory/{id}".
+func TestServer_ResourceTemplateRead(t *testing.T) {
+	s := NewServer("res-srv", "1.0")
+	s.RegisterResource(&Resource{
+		URI:         "gracedb://memory/{id}",
+		Name:        "Memory",
+		Description: "a memory by id",
+		MIMEType:    "text/plain",
+		Read: func(ctx context.Context, uri string) (*ResourceContent, error) {
+			return &ResourceContent{URI: uri, MIMEType: "text/plain", Text: "content of " + uri}, nil
+		},
+	})
+
+	// A concrete URI within the template shape resolves to the registered
+	// resource and the Read handler receives the concrete URI.
+	resp, err := s.HandleRequest(context.Background(), map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+		"params": map[string]any{"uri": "gracedb://memory/mem-9"},
+	})
+	if err != nil {
+		t.Fatalf("resources/read: %v", err)
+	}
+	result := resp["result"].(map[string]any)
+	contents := result["contents"].([]map[string]any)
+	if len(contents) != 1 {
+		t.Fatalf("expected 1 content item, got %d", len(contents))
+	}
+	if contents[0]["text"] != "content of gracedb://memory/mem-9" {
+		t.Errorf("unexpected text: %v", contents[0]["text"])
+	}
+
+	// A concrete URI outside the template shape is still not found.
+	missResp, err := s.HandleRequest(context.Background(), map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+		"params": map[string]any{"uri": "gracedb://memory/other/deep"},
+	})
+	if err != nil {
+		t.Fatalf("resources/read: %v", err)
+	}
+	perr, hasErr := missResp["error"].(map[string]any)
+	if !hasErr {
+		t.Fatalf("expected error for out-of-shape URI")
+	}
+	if code := errorCode(perr["code"]); code != -32002 {
+		t.Errorf("expected code -32002, got %v", perr["code"])
+	}
+}
+
 // prompts/list and prompts/get render a message sequence.
 func TestServer_PromptsListAndGet(t *testing.T) {
 	s := NewServer("prompt-srv", "1.0")

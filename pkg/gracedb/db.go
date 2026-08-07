@@ -18,6 +18,9 @@ type DB struct {
 	embedder types.Embedder
 	graph_   *graph.GraphStore
 	rdf_     *rdf.Store
+	// mcpCaps, when non-nil, trims which capability clusters db.MCPServer()
+	// advertises. Nil means all capabilities are enabled.
+	mcpCaps *types.MCPServerCapabilities
 }
 
 // Option is a functional option for configuring the database.
@@ -94,6 +97,19 @@ func WithKVBackend(kv types.KVBackend) Option {
 	}
 }
 
+// WithCapabilities selects which MCP capability clusters the db.MCPServer()
+// facade advertises in the initialize handshake. When the option is omitted,
+// every cluster (tools, resources and prompts) is enabled.
+func WithCapabilities(tools, resources, prompts bool) Option {
+	return func(c *types.Config) {
+		c.MCPCaps = &types.MCPServerCapabilities{
+			Tools:     tools,
+			Resources: resources,
+			Prompts:   prompts,
+		}
+	}
+}
+
 // Open opens or creates a gracedb database.
 func Open(path string, opts ...Option) (*DB, error) {
 	cfg := types.DefaultConfig()
@@ -112,6 +128,7 @@ func Open(path string, opts ...Option) (*DB, error) {
 		embedder: cfg.Embedder,
 		graph_:   graph.NewGraphStore(s.KV()),
 		rdf_:     rdf.NewStore(s.KV()),
+		mcpCaps:  cfg.MCPCaps,
 	}
 
 	// Start background memory cleanup.
@@ -145,6 +162,58 @@ func (db *DB) NewMCPServer(name, version string) *mcp.Server {
 	toolbox := db.GraphRAGTools()
 	defs := toolbox.Definitions()
 	return mcp.FromToolbox(name, version, defs, toolbox.Call)
+}
+
+// MCPServer creates a complete MCP server exposing all three capability
+// clusters: tools, resources and prompts. It composes the GraphRAG toolbox,
+// the gracedb:// resource provider and the prompt templates into one server.
+// Call WithCapabilities when opening the DB to trim which clusters are
+// advertised.
+func (db *DB) MCPServer() *mcp.Server {
+	toolbox := db.GraphRAGTools()
+	defs := toolbox.Definitions()
+
+	s := mcp.NewServer("gracedb", "1.0")
+	for _, td := range defs {
+		tool := &mcp.Tool{
+			Name:        td.Name,
+			Description: td.Description,
+			InputSchema: mcp.NormalizeSchema(td.InputSchema, nil),
+			Handler: func(ctx context.Context, args map[string]any) (any, error) {
+				return toolbox.Call(ctx, td.Name, args)
+			},
+		}
+		s.RegisterTool(tool)
+	}
+
+	rs := db.GraphRAGResources()
+	for _, rd := range rs.List() {
+		res := &mcp.Resource{
+			URI:         rd.URI,
+			Name:        rd.Name,
+			Description: rd.Description,
+			MIMEType:    rd.MIMEType,
+		}
+		res.Read = func(ctx context.Context, uri string) (*mcp.ResourceContent, error) {
+			return rs.Read(ctx, uri)
+		}
+		s.RegisterResource(res)
+	}
+
+	ps := db.GraphRAGPrompts()
+	for _, pd := range ps.Defs() {
+		s.RegisterPrompt(&mcp.Prompt{
+			Name:        pd.Name,
+			Description: pd.Description,
+			Arguments:   pd.Arguments,
+			Render:      pd.Render,
+		})
+	}
+
+	if db.mcpCaps != nil {
+		s.SetCapabilities(db.mcpCaps.Tools, db.mcpCaps.Resources, db.mcpCaps.Prompts)
+	}
+	return s
 }
 
 // Ready reports whether the database is accessible.

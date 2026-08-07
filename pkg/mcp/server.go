@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -159,6 +160,18 @@ func (s *Server) RegisterTools(tools []*Tool) {
 	for _, t := range tools {
 		s.RegisterTool(t)
 	}
+}
+
+// SetCapabilities configures which capability clusters are advertised in the
+// initialize handshake. Calling it with all-false yields a server that answers
+// no capability group. NewServer enables all three; FromToolbox enables only
+// tools.
+func (s *Server) SetCapabilities(tools, resources, prompts bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enableTools = tools
+	s.enableResources = resources
+	s.enablePrompts = prompts
 }
 
 // HandleRequest processes a single MCP JSON-RPC request.
@@ -354,6 +367,9 @@ func (s *Server) handleResourceRead(ctx context.Context, id any, params map[stri
 
 	s.mu.RLock()
 	r, ok := s.resources[uri]
+	if !ok {
+		r, ok = s.matchResourceTemplate(uri)
+	}
 	s.mu.RUnlock()
 	if !ok {
 		return makeError(id, CodeResourceNotFound, fmt.Sprintf("resource not found: %s", uri)), nil
@@ -400,6 +416,59 @@ func (s *Server) handlePromptsList(id any) (map[string]any, error) {
 		"id":      id,
 		"result":  map[string]any{"prompts": prompts},
 	}, nil
+}
+
+// matchResourceTemplate resolves a concrete resource URI against registered
+// template URIs like "gracedb://memory/{id}". Per the MCP resource model, each
+// {name} placeholder in the template matches one non-empty URI segment, so a
+// registered template answers concrete reads within its shape. Exact keys are
+// tried first by the caller; this only fills in template matches.
+func (s *Server) matchResourceTemplate(uri string) (*Resource, bool) {
+	for _, r := range s.resources {
+		if resourceTemplateMatches(r.URI, uri) {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
+// resourceTemplateMatches reports whether the concrete URI matches the template
+// pattern. A {name} token matches exactly one path segment; other segments must
+// match literally.
+func resourceTemplateMatches(template, concrete string) bool {
+	tParts := splitURISegments(template)
+	cParts := splitURISegments(concrete)
+	if len(tParts) != len(cParts) {
+		return false
+	}
+	for i, t := range tParts {
+		if isTemplateSegment(t) {
+			if cParts[i] == "" {
+				return false
+			}
+			continue
+		}
+		if t != cParts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// isTemplateSegment reports whether a URI segment is a {name} placeholder.
+func isTemplateSegment(seg string) bool {
+	return len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}'
+}
+
+// splitURISegments splits a URI into its non-empty "/" separated segments.
+func splitURISegments(uri string) []string {
+	var segs []string
+	for _, s := range strings.Split(uri, "/") {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	return segs
 }
 
 // handlePromptGet looks up a prompt by name and renders it from its arguments.
