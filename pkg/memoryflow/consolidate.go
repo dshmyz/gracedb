@@ -111,6 +111,103 @@ func consolidateDefaults(opts ConsolidateOptions) ConsolidateOptions {
 	return opts
 }
 
+// sortByID orders records by their ID, ascending, as a deterministic tiebreaker
+// for every built-in main-memory selector.
+func sortByID(cluster []*types.MemoryRecord) {
+	sort.SliceStable(cluster, func(i, j int) bool { return cluster[i].ID < cluster[j].ID })
+}
+
+// SelectByStrength returns the cluster member with the highest current
+// Strength(now). Ties are broken by ID (lexicographically smallest) so the pick
+// is deterministic regardless of input order.
+func SelectByStrength(cluster []*types.MemoryRecord, now time.Time) *types.MemoryRecord {
+	best := cluster[0]
+	for _, m := range cluster[1:] {
+		if m.Strength(now) > best.Strength(now) ||
+			(m.Strength(now) == best.Strength(now) && m.ID < best.ID) {
+			best = m
+		}
+	}
+	return best
+}
+
+// SelectByImportance returns the cluster member with the highest Importance.
+// Ties broken by ID.
+func SelectByImportance(cluster []*types.MemoryRecord, _ time.Time) *types.MemoryRecord {
+	best := cluster[0]
+	for _, m := range cluster[1:] {
+		if m.Importance > best.Importance ||
+			(m.Importance == best.Importance && m.ID < best.ID) {
+			best = m
+		}
+	}
+	return best
+}
+
+// SelectByRecency returns the cluster member with the latest UpdatedAt.
+// Ties broken by ID.
+func SelectByRecency(cluster []*types.MemoryRecord, _ time.Time) *types.MemoryRecord {
+	best := cluster[0]
+	for _, m := range cluster[1:] {
+		if m.UpdatedAt.After(best.UpdatedAt) ||
+			(m.UpdatedAt.Equal(best.UpdatedAt) && m.ID < best.ID) {
+			best = m
+		}
+	}
+	return best
+}
+
+// SelectByOldest returns the cluster member with the earliest CreatedAt.
+// Ties broken by ID.
+func SelectByOldest(cluster []*types.MemoryRecord, _ time.Time) *types.MemoryRecord {
+	best := cluster[0]
+	for _, m := range cluster[1:] {
+		if m.CreatedAt.Before(best.CreatedAt) ||
+			(m.CreatedAt.Equal(best.CreatedAt) && m.ID < best.ID) {
+			best = m
+		}
+	}
+	return best
+}
+
+// SelectByNewest returns the cluster member with the latest CreatedAt.
+// Ties broken by ID.
+func SelectByNewest(cluster []*types.MemoryRecord, _ time.Time) *types.MemoryRecord {
+	best := cluster[0]
+	for _, m := range cluster[1:] {
+		if m.CreatedAt.After(best.CreatedAt) ||
+			(m.CreatedAt.Equal(best.CreatedAt) && m.ID < best.ID) {
+			best = m
+		}
+	}
+	return best
+}
+
+// resolveMainPicker maps a ConsolidateOptions.MainBy value to a main-memory
+// selector function. Unknown values and "custom" without a selector fall back
+// to SelectByStrength.
+func resolveMainPicker(opts ConsolidateOptions) func(cluster []*types.MemoryRecord, now time.Time) *types.MemoryRecord {
+	switch opts.MainBy {
+	case "", "strength":
+		return SelectByStrength
+	case "importance":
+		return SelectByImportance
+	case "recency":
+		return SelectByRecency
+	case "oldest":
+		return SelectByOldest
+	case "newest":
+		return SelectByNewest
+	case "custom":
+		if opts.MainSelector != nil {
+			return opts.MainSelector
+		}
+		return SelectByStrength
+	default:
+		return SelectByStrength
+	}
+}
+
 // ConsolidateMemories finds clusters of similar memories in a user's namespace
 // bucket and merges each cluster. The memory with the highest Strength is the
 // main memory; the others become sub-memories. In soft mode (default) the
@@ -176,12 +273,17 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 		}
 
 		res.Clusters++
-		// Main = highest strength; remaining = sub-memories.
-		sort.Slice(cluster, func(a, b int) bool {
-			return cluster[a].Strength(now) > cluster[b].Strength(now)
-		})
-		main := cluster[0]
-		subs := cluster[1:]
+		// Main = selected by strategy; remaining = sub-memories.
+		main := resolveMainPicker(opts)(cluster, now)
+		if !clusterContains(cluster, main) {
+			main = cluster[0] // defensive: selector returned a non-member
+		}
+		subs := make([]*types.MemoryRecord, 0, len(cluster)-1)
+		for _, m := range cluster {
+			if m.ID != main.ID {
+				subs = append(subs, m)
+			}
+		}
 
 		mergedContent := mergeContents(main, subs)
 		mergedMeta := mergeMetadata(main, subs)
@@ -229,6 +331,17 @@ func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace str
 	}
 
 	return res, nil
+}
+
+// clusterContains reports whether cluster holds a record with the same ID as
+// want. Used to guard against a MainSelector returning a non-member.
+func clusterContains(cluster []*types.MemoryRecord, want *types.MemoryRecord) bool {
+	for _, m := range cluster {
+		if m.ID == want.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeContents concatenates the main memory's content with each sub-memory's
