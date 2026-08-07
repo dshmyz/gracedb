@@ -54,6 +54,94 @@ func TestKVContract_memkv(t *testing.T) {
 	runKVContract(t, "memkv", newMemKV())
 }
 
+// TestCrossEngineSnapshot proves the shared snapshot format is protocol-agnostic:
+// a backup taken from a badger-backed store restores into an in-memory store and
+// vice versa, so data can move between engines unchanged.
+func TestCrossEngineSnapshot(t *testing.T) {
+	// Populate a badger-backed store.
+	dir, err := os.MkdirTemp("", "kv-xengine-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	src, err := New(&types.Config{Path: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	if err := src.Update(func(tx KVTxn) error {
+		for i := 0; i < 6; i++ {
+			if e := tx.Set([]byte("key:item-"+string("abcdef"[i])), []byte("val")); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := src.Backup(&buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore the badger snapshot into an in-memory store and verify content.
+	dst := newMemKV()
+	defer dst.Close()
+	if err := dst.Restore(bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := dst.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("key:"))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			n++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 6 {
+		t.Fatalf("badger→memkv restore: expected 6 keys, got %d", n)
+	}
+
+	// Round-trip the other direction: memkv snapshot back into a badger store.
+	var buf2 bytes.Buffer
+	if err := dst.Backup(&buf2); err != nil {
+		t.Fatal(err)
+	}
+	dir2, err := os.MkdirTemp("", "kv-xengine-2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir2) })
+	back, err := New(&types.Config{Path: dir2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Close()
+	if err := back.Restore(bytes.NewReader(buf2.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	var n2 int
+	if err := back.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte("key:"))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			n2++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 6 {
+		t.Fatalf("memkv→badger restore: expected 6 keys, got %d", n2)
+	}
+}
+
 func kvContractRoundTrip(t *testing.T, kv KVBackend) {
 	// Set a value.
 	if err := kv.Update(func(tx KVTxn) error {

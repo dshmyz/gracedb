@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -143,6 +144,25 @@ func (s *BadgerStore) DB() *badger.DB {
 // KV returns the underlying KVBackend backend-agnostic handle.
 func (s *BadgerStore) KV() KVBackend {
 	return s.kv
+}
+
+// Sync flushes the underlying backend to durable storage. No-op for the
+// in-memory backend.
+func (s *BadgerStore) Sync() error {
+	return s.kv.Sync()
+}
+
+// Backup streams a consistent snapshot of the store to w in the shared,
+// protocol-agnostic KVBackend snapshot format. A snapshot written here can be
+// restored into any KVBackend, including the in-memory engine.
+func (s *BadgerStore) Backup(w io.Writer) error {
+	return s.kv.Backup(w)
+}
+
+// Restore loads a snapshot previously written by Backup, merging into the
+// existing data. Independent of the underlying storage engine.
+func (s *BadgerStore) Restore(r io.Reader) error {
+	return s.kv.Restore(r)
 }
 
 // View runs fn inside a read-only transaction.

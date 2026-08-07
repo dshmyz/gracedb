@@ -6,10 +6,13 @@ import (
 	"os"
 )
 
-// Backup creates a full database backup to the given path.
+// Backup creates a full database backup to the given path in the shared,
+// protocol-agnostic KVBackend snapshot format. Restoring a backup is
+// independent of the storage engine, so a snapshot can be moved between a
+// badger-backed database and an in-memory one.
 func (db *DB) Backup(path string) error {
-	// Flush memtable before backup.
-	if err := db.store_.DB().Sync(); err != nil {
+	// Flush the underlying storage before snapshotting.
+	if err := db.store_.Sync(); err != nil {
 		return fmt.Errorf("flush before backup: %w", err)
 	}
 
@@ -20,10 +23,8 @@ func (db *DB) Backup(path string) error {
 	}
 	defer f.Close()
 
-	// Use Badger native backup API (returns writer, error).
-	_, err = db.store_.DB().Backup(f, 0)
-	if err != nil {
-		return fmt.Errorf("badger backup: %w", err)
+	if err := db.store_.Backup(f); err != nil {
+		return fmt.Errorf("kv backup: %w", err)
 	}
 	return nil
 }
@@ -37,10 +38,9 @@ func (db *DB) Restore(backupPath string) error {
 		return fmt.Errorf("read backup file: %w", err)
 	}
 
-	// Load backup data. Badger Load requires a reader and number of workers.
 	r := bytes.NewReader(data)
-	if err := db.store_.DB().Load(r, 1); err != nil {
-		return fmt.Errorf("badger restore: %w", err)
+	if err := db.store_.Restore(r); err != nil {
+		return fmt.Errorf("kv restore: %w", err)
 	}
 
 	// Rebuild all collection indexes after restore.
