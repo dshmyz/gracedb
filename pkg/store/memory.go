@@ -383,6 +383,9 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 		if rec.Archived && !req.IncludeArchived {
 			continue
 		}
+		if !matchesMetadataFilter(rec, req.MetadataFilter) {
+			continue
+		}
 		recencyScore := memoryRecencyScore(rec, now, memoryRecencyHalfLife(req))
 		score.strengthScore = rec.StrengthWith(now, s.getStrengthCfg())
 		score.importanceScore = clamp01(rec.Importance)
@@ -429,6 +432,58 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 	}, nil
 }
 
+// matchesMetadataFilter reports whether rec's Metadata satisfies all key/value
+// pairs in filter (AND semantics). A nil or empty filter matches everything. A
+// memory matches only when, for every filter key, its own Metadata contains an
+// equal value. Numeric values are compared with float tolerance because stored
+// metadata is round-tripped through JSON (numbers decode as float64).
+func matchesMetadataFilter(rec *types.MemoryRecord, filter map[string]any) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	for key, want := range filter {
+		got, ok := rec.Metadata[key]
+		if !ok {
+			return false
+		}
+		if !metadataValueEqual(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// metadataValueEqual compares two metadata values, treating numeric scalars as
+// equal across int/float types within a small epsilon.
+func metadataValueEqual(got, want any) bool {
+	gotF, gotNum := asFloat(got)
+	wantF, wantNum := asFloat(want)
+	if gotNum && wantNum {
+		return gotF == wantF
+	}
+	return got == want
+}
+
+// asFloat returns v as a float64 if v is a numeric scalar.
+func asFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
 // listBucketMemories lists all non-expired memories in a bucket, ranked by
 // strength (then recency as a tiebreaker). It is used when SearchMemory is
 // called with no query and no query vector, so "list everything" flows (e.g.
@@ -461,6 +516,9 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 			continue
 		}
 		if rec.Archived && !req.IncludeArchived {
+			continue
+		}
+		if !matchesMetadataFilter(rec, req.MetadataFilter) {
 			continue
 		}
 		strength := rec.StrengthWith(now, s.getStrengthCfg())

@@ -200,6 +200,11 @@ type MemorySearchRequest struct {
 	// IncludeArchived includes archived (forgotten) memories in results.
 	// Default false hides them.
 	IncludeArchived bool
+	// MetadataFilter, when non-nil, restricts results to memories whose Metadata
+	// matches every key/value pair in the filter (AND semantics): a memory is kept
+	// only if, for each filter key, its own Metadata holds an equal value. A nil
+	// or empty filter applies no restriction (backward compatible).
+	MetadataFilter map[string]any
 	// Context carries a deadline/cancellation for memory search. If nil,
 	// context.Background() is used.
 	Context context.Context

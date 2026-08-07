@@ -520,4 +520,38 @@ func TestDB_SetMemoryStrengthConfig_HotUpdate(t *testing.T) {
 	}
 }
 
+// TestDB_SearchMemory_MetadataFilter verifies the metadata filter flows through
+// the DB facade: only memories whose Metadata matches the filter are returned.
+func TestDB_SearchMemory_MetadataFilter(t *testing.T) {
+	db := testDB(t)
+
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID: "m-pref", Content: "User prefers cats.",
+		Scope: types.MemoryScopeUser, UserID: "user-1", Namespace: "prefs",
+		Metadata: map[string]any{"category": "preference"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID: "m-fact", Content: "A daily fact about tea.",
+		Scope: types.MemoryScopeUser, UserID: "user-1", Namespace: "prefs",
+		Metadata: map[string]any{"category": "fact"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lexical query matches m-pref's content; the filter keeps only the
+	// preference memory.
+	resp, err := db.SearchMemory(types.MemorySearchRequest{
+		Query: "cats", Scope: types.MemoryScopeUser, UserID: "user-1", Namespace: "prefs",
+		TopK: 10, MetadataFilter: map[string]any{"category": "preference"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Memory.ID != "m-pref" {
+		t.Fatalf("expected only the preference memory, got %+v", resp.Results)
+	}
+}
+
 var _ types.Embedder = topicEmbedder{}

@@ -102,6 +102,26 @@ archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.Arc
 
 **检索时想找回归档记忆**：`MemorySearchRequest{..., IncludeArchived: true}`。
 
+### 3.3 检索时按元数据精确过滤
+
+写记忆时可附任意 `Metadata`（`map[string]any`，如分类/来源/标签）；检索时用 `MetadataFilter` 按 **AND** 语义精确过滤——每个 filter 键都必须与记忆自身的 `Metadata` 匹配相等才命中。空查询列表路径同样生效。
+
+```go
+// 记：附带元数据
+db.SaveMemory(types.MemorySaveRequest{
+    UserID: "user-1", Namespace: "notes", Content: "用户喜欢猫咪",
+    Metadata: map[string]any{"category": "preference", "source": "diary"},
+})
+
+// 查：只召回 category=preference 的记忆（可叠加来源）
+resp, _ := db.SearchMemory(types.MemorySearchRequest{
+    Query: "cat", UserID: "user-1", Namespace: "notes", TopK: 5,
+    MetadataFilter: map[string]any{"category": "preference"},
+})
+```
+
+> 数值型值（int/float）比较时做类型宽容处理，存储经 JSON 往返后不会因 `3` vs `3.0` 误判不等。
+
 ---
 
 ## 4. 记忆提炼 / 合并 + 回溯

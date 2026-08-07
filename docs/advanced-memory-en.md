@@ -101,6 +101,26 @@ archived, err := store.ArchiveWeakMemories("memory:user:user-1:diary", store.Arc
 
 **To pull archived memories back into results**: `MemorySearchRequest{..., IncludeArchived: true}`.
 
+### 3.3 Precise metadata filtering on retrieval
+
+Attach arbitrary `Metadata` (`map[string]any`, e.g. category/source/tags) when saving; filter retrieval with `MetadataFilter` under **AND** semantics — every filter key must equal the memory's own `Metadata` value to match. The empty-query list path applies it too.
+
+```go
+// Save with metadata
+db.SaveMemory(types.MemorySaveRequest{
+    UserID: "user-1", Namespace: "notes", Content: "The user likes cats",
+    Metadata: map[string]any{"category": "preference", "source": "diary"},
+})
+
+// Search: recall only category=preference memories (can add source too)
+resp, _ := db.SearchMemory(types.MemorySearchRequest{
+    Query: "cat", UserID: "user-1", Namespace: "notes", TopK: 5,
+    MetadataFilter: map[string]any{"category": "preference"},
+})
+```
+
+> Numeric values are compared tolerantly across int/float, so `3` vs `3.0` after a JSON round-trip doesn't fail the equality match.
+
 ---
 
 ## 4. Memory consolidation + trace-back
