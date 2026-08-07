@@ -45,6 +45,11 @@ func BenchmarkRebuildFTSIndex5000(b *testing.B) {
 }
 
 func benchmarkRebuildFTSIndex(b *testing.B, n int) {
+	// Under -short, drop the largest corpus so `go test -short -bench=.` stays
+	// fast while still exercising the rebuild path at realistic sizes.
+	if testing.Short() && n == 5000 {
+		b.Skip("skip 5000-doc rebuild under -short")
+	}
 	s, _ := seedCollectionFTS(b, n)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -85,6 +90,11 @@ func BenchmarkRebuildMemoryFTSIndex5000(b *testing.B) {
 }
 
 func benchmarkRebuildMemoryFTSIndex(b *testing.B, n int) {
+	// Under -short, drop the largest bucket so `go test -short -bench=.` stays
+	// fast while still exercising the rebuild path at realistic sizes.
+	if testing.Short() && n == 5000 {
+		b.Skip("skip 5000-memory rebuild under -short")
+	}
 	s, bucketID := seedMemoryFTS(b, n)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
