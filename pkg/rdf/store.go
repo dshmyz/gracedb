@@ -464,6 +464,7 @@ func (s *Store) execGrouped(bindings []map[string]Term, variables []string, mods
 	}
 
 	out := make([]map[string]Term, 0, len(order))
+	outMembers := make([][]map[string]Term, 0, len(order))
 	for _, key := range order {
 		members := groups[key]
 		row := map[string]Term{}
@@ -478,6 +479,28 @@ func (s *Store) execGrouped(bindings []map[string]Term, variables []string, mods
 			row["?"+ag.asVar] = evalAggregate(members, ag)
 		}
 		out = append(out, row)
+		outMembers = append(outMembers, members)
+	}
+
+	// HAVING filters group rows, referencing either a recomputed aggregate
+	// (over the group's members) or a projected alias.
+	if mods.Having != nil {
+		h := mods.Having
+		filtered := out[:0]
+		for i, row := range out {
+			var got *Term
+			if h.isAggregate {
+				t := evalAggregate(outMembers[i], h.aggExpr)
+				got = &t
+			} else if t, ok := row[h.varName]; ok {
+				cp := t
+				got = &cp
+			}
+			if got != nil && evalFilter(*got, h.op, h.rhs) {
+				filtered = append(filtered, row)
+			}
+		}
+		out = filtered
 	}
 	return out, nil
 }

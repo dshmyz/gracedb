@@ -23,6 +23,7 @@ type solutionModifiers struct {
 
 	GroupVars  []string        // GROUP BY ?a ?b (normalized, with leading '?')
 	Aggregates []aggregateExpr // projected aggregation expressions (SELECT (fn(?) AS ?alias))
+	Having     *havingClause   // HAVING <cond> on aggregated groups (optional)
 
 	Offset int // >0 = skip this many leading rows
 	Limit  int // >0 = apply LIMIT
@@ -33,6 +34,17 @@ type aggregateExpr struct {
 	fn    string // COUNT | SUM | MIN | MAX | AVG | GROUP_CONCAT | SAMPLE
 	varOr string // input variable "?o", or "*" (COUNT only)
 	asVar string // alias without the leading '?', e.g. "c"
+}
+
+// havingClause is a post-group filter. Its left side is either an aggregate
+// call (isAggregate, recomputed over each group's members) or a projected alias
+// variable (varName, looked up in the assembled group row).
+type havingClause struct {
+	isAggregate bool
+	aggExpr     aggregateExpr
+	varName     string // normalized alias with leading '?', when !isAggregate
+	op          string // "=", "!=", "<", "<=", ">", ">="
+	rhs         Term
 }
 
 // whereGroup is one alternation branch of the WHERE clause: a conjunctive run of
@@ -573,7 +585,95 @@ func parseTailModifiers(query string) (solutionModifiers, int, error) {
 
 	mods.GroupVars = splitGroupBy(tail)
 
+	// HAVING <cond> — a parenthesized comparison on aggregated groups.
+	if idx := strings.Index(strings.ToUpper(tail), "HAVING"); idx >= 0 {
+		if h := parseHavingClause(tail[idx:]); h != nil {
+			mods.Having = h
+		}
+	}
+
 	return mods, close, nil
+}
+
+// parseHavingClause parses a `HAVING (<cond>)` clause. The condition's left
+// side may be an aggregate call (COUNT(?x)) or a projected alias variable
+// (?c); the right side is a literal/IRI compared with the standard operators.
+func parseHavingClause(rest string) *havingClause {
+	open := strings.Index(rest, "(")
+	if open < 0 {
+		return nil
+	}
+	openIdx := open
+	closeIdx := findCloseBrace(rest, openIdx)
+	if closeIdx < 0 {
+		return nil
+	}
+	inner := strings.TrimSpace(rest[openIdx+1 : closeIdx])
+	if inner == "" {
+		return nil
+	}
+
+	// Locate the comparison operator (longest first).
+	opIdx, op := -1, ""
+	for _, cand := range []string{"<=", ">=", "!=", "=", "<", ">"} {
+		if i := strings.Index(inner, cand); i > 0 {
+			// Prefer the earliest operator to keep aggregate calls intact when
+			// the fn name itself contains no operator symbols (it won't).
+			if opIdx < 0 || i < opIdx {
+				opIdx, op = i, cand
+			}
+		}
+	}
+	if opIdx < 0 {
+		return nil
+	}
+	left := strings.TrimSpace(inner[:opIdx])
+	right := strings.TrimSpace(inner[opIdx+len(op):])
+
+	h := &havingClause{op: op}
+	if ag, ok := parseBareAggregate(left); ok {
+		h.isAggregate = true
+		h.aggExpr = ag
+	} else if isVar(left) {
+		h.varName = normalizeVar(left)
+	} else {
+		return nil // unsupported left side
+	}
+
+	rhs := parseTerm(right)
+	if rhs.Kind == "" {
+		return nil // right side must be a constant
+	}
+	h.rhs = rhs
+	return h
+}
+
+// parseBareAggregate parses a bare aggregate call like `COUNT(?x)` (no AS
+// alias) into an aggregateExpr, with empty asVar. Returns ok false when the
+// shape is not a supported aggregate call.
+func parseBareAggregate(s string) (aggregateExpr, bool) {
+	open := strings.Index(s, "(")
+	close := strings.LastIndex(s, ")")
+	if open < 0 || close < 0 || close != len(s)-1 {
+		return aggregateExpr{}, false
+	}
+	fn := strings.ToUpper(strings.TrimSpace(s[:open]))
+	arg := strings.TrimSpace(s[open+1 : close])
+	switch fn {
+	case "COUNT", "SUM", "MIN", "MAX", "AVG", "GROUP_CONCAT", "SAMPLE":
+	default:
+		return aggregateExpr{}, false
+	}
+	if arg == "*" {
+		if fn != "COUNT" {
+			return aggregateExpr{}, false
+		}
+		return aggregateExpr{fn: fn, varOr: "*"}, true
+	}
+	if !isVar(arg) {
+		return aggregateExpr{}, false
+	}
+	return aggregateExpr{fn: fn, varOr: normalizeVar(arg)}, true
 }
 
 // extractFilterAndSplitUnion removes an optional top-level FILTER(...) group
