@@ -80,6 +80,28 @@ type AutoTrigger struct {
 	AfterWrites int
 }
 
+// AutoConsolidateMeta describes the trigger context of one automatic
+// consolidation run.
+//
+// TriggerBy summarises why the run fired:
+//   "event"             — a named AutoTrigger.On event fired
+//   "after_writes"      — the write-count threshold fired
+//   "event,after_writes" — both fired together
+type AutoConsolidateMeta struct {
+	Event     string // the write event: "ingest" / "close" / "diary"
+	TriggerBy string
+	UserID    string
+	Scope     string
+	Namespace string
+}
+
+// AutoConsolidateResult packages the outcome of a successful automatic
+// consolidation run together with its trigger context.
+type AutoConsolidateResult struct {
+	Meta   AutoConsolidateMeta
+	Result *ConsolidateResult // Clusters / Merged / Removed
+}
+
 // ConsolidateResult reports what a consolidation run did.
 type ConsolidateResult struct {
 	// Clusters is the number of clusters that met MinClusterSize and were
@@ -170,8 +192,10 @@ func (s *Service) bumpPendingWrites() {
 
 // maybeAutoConsolidate runs an automatic consolidation for a scope:namespace
 // bucket when the configured trigger says so and the throttle window has
-// passed. Failures are swallowed: consolidation is a background enhancement and
-// must never fail the write path that invoked it.
+// passed. Failures never fail the write path that invoked it: consolidation is
+// a background enhancement. Observability is delivered through the optional
+// OnAutoConsolidate / OnAutoConsolidateError callbacks, which run synchronously
+// outside autoMu so they cannot deadlock the write path.
 func (s *Service) maybeAutoConsolidate(ctx context.Context, userID, scope, namespace, event string) {
 	s.autoMu.Lock()
 	if s.consol == nil || !s.consol.Trigger.Enabled {
@@ -191,20 +215,68 @@ func (s *Service) maybeAutoConsolidate(ctx context.Context, userID, scope, names
 		return
 	}
 	s.autoRuns++
+	// Keep a reference to the callbacks so we invoke them after unlocking.
+	onOK := s.onAutoConsolidate
+	onErr := s.onAutoConsolidateError
 	s.autoMu.Unlock()
 
-	// Zero opts merges the service config inside ConsolidateMemories.
-	if _, err := s.ConsolidateMemories(ctx, userID, namespace, ConsolidateOptions{}); err != nil {
-		return // swallow: consolidation must not fail the write path
+	meta := AutoConsolidateMeta{
+		Event:     event,
+		TriggerBy: triggerSource(trig, event, afterWritesMet),
+		UserID:    userID,
+		Scope:     scope,
+		Namespace: namespace,
 	}
 
+	// Zero opts merges the service config inside ConsolidateMemories.
+	res, err := s.ConsolidateMemories(ctx, userID, namespace, ConsolidateOptions{})
+
+	// Commit the run timestamp regardless of success: the throttle still applies
+	// after a failure so we don't retry-storm on a persistent error.
 	s.autoMu.Lock()
-	s.pendingWrites = 0
 	if s.lastConsolidation == nil {
 		s.lastConsolidation = make(map[string]time.Time)
 	}
 	s.lastConsolidation[key] = s.nowFunc()
 	s.autoMu.Unlock()
+
+	if err != nil {
+		// Swallow for the write path but surface it through the observer.
+		if onErr != nil {
+			onErr(err, meta)
+		}
+		return
+	}
+
+	s.autoMu.Lock()
+	s.pendingWrites = 0
+	s.autoMu.Unlock()
+	if onOK != nil {
+		onOK(&AutoConsolidateResult{Meta: meta, Result: res})
+	}
+}
+
+// triggerSource summarises why a trigger fired for the given event and
+// write-count state, for AutoConsolidateMeta.TriggerBy.
+func triggerSource(trig AutoTrigger, event string, afterWritesMet bool) string {
+	var parts []string
+	if len(trig.On) > 0 {
+		for _, e := range trig.On {
+			if e == event {
+				parts = append(parts, "event")
+				break
+			}
+		}
+	} else if trig.AfterWrites <= 0 {
+		parts = append(parts, "event") // events-by-default also report event
+	}
+	if trig.AfterWrites > 0 && afterWritesMet {
+		parts = append(parts, "after_writes")
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "event")
+	}
+	return strings.Join(parts, ",")
 }
 
 // triggerFires reports whether a trigger config wants consolidation for the

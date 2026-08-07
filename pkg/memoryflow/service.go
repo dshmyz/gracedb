@@ -42,6 +42,11 @@ type Service struct {
 	lastConsolidation map[string]time.Time // key: scope + ":" + namespace
 	autoRuns          uint64               // counters runs (for tests)
 	nowFunc           func() time.Time     // injectable clock for tests
+
+	// Optional observers for automatic consolidation (nil = not registered).
+	// Guarded by autoMu; invoked synchronously outside the lock.
+	onAutoConsolidate      func(*AutoConsolidateResult)
+	onAutoConsolidateError func(error, AutoConsolidateMeta)
 }
 
 // autoConsolidateThrottle is the minimum gap between automatic consolidations
@@ -88,6 +93,28 @@ func WithRecallStrategy(s RecallStrategy) Option {
 func WithConsolidation(cfg ConsolidateOptions) Option {
 	return func(svc *Service) {
 		svc.consol = &cfg
+	}
+}
+
+// OnAutoConsolidate registers a callback fired after a successful automatic
+// consolidation. It receives the real ConsolidateResult and the trigger
+// context. The callback runs synchronously outside the internal auto-trigger
+// lock (so it must not call back into a blocking service method that re-enters
+// consolidation); it is never awaited and the result is already committed.
+func OnAutoConsolidate(fn func(*AutoConsolidateResult)) Option {
+	return func(svc *Service) {
+		svc.onAutoConsolidate = fn
+	}
+}
+
+// OnAutoConsolidateError registers a callback fired when an automatic
+// consolidation fails. It receives the error that is otherwise swallowed, plus
+// the trigger context. Like OnAutoConsolidate it runs synchronously outside the
+// auto-trigger lock and never fails the write path. A nil callback (unset)
+// restores the default of silently ignoring the error.
+func OnAutoConsolidateError(fn func(error, AutoConsolidateMeta)) Option {
+	return func(svc *Service) {
+		svc.onAutoConsolidateError = fn
 	}
 }
 
