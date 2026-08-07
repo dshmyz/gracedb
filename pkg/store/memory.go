@@ -18,6 +18,7 @@ const (
 	memVecPrefix  = "mem:vec:"
 	memFTSPrefix  = "mem:fts:"
 	memContPrefix = "mem:content:"
+	memIdxPrefix  = "mem:idx:"
 )
 
 // resolveMemoryBucket determines the bucket ID for a memory.
@@ -150,7 +151,7 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 		}
 
 		// Index: memoryID -> bucketID for lookup by ID alone.
-		idxKey := []byte(fmt.Sprintf("mem:idx:%s", req.MemoryID))
+		idxKey := []byte(fmt.Sprintf(memIdxPrefix+"%s", req.MemoryID))
 		return tx.Set(idxKey, []byte(bucketID))
 	})
 	if err != nil {
@@ -274,7 +275,7 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 			[]byte(fmt.Sprintf("%s%s:%s", memPrefix, bucketID, memoryID)),
 			[]byte(fmt.Sprintf("%s%s:%s", memContPrefix, bucketID, memoryID)),
 			[]byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, memoryID)),
-			[]byte(fmt.Sprintf("mem:idx:%s", memoryID)),
+			[]byte(fmt.Sprintf(memIdxPrefix+"%s", memoryID)),
 		}
 		for _, k := range keys {
 			tx.Delete(k)
@@ -560,6 +561,30 @@ func (s *BadgerStore) scanBucketMemoryIDs(bucketID string) ([]string, error) {
 	return ids, err
 }
 
+// EnumMemoryBuckets returns the de-duplicated set of memory buckets that
+// currently hold at least one memory. It derives the set from the mem:idx:
+// reverse index (each entry maps a memoryID to its bucketID), so a bucket is
+// reported iff it has live memories regardless of scope/user/namespace. Order
+// is unspecified.
+func (s *BadgerStore) EnumMemoryBuckets() ([]string, error) {
+	seen := make(map[string]struct{})
+	var buckets []string
+	err := s.View(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(memIdxPrefix))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			bucket := string(it.Value())
+			if _, ok := seen[bucket]; ok {
+				continue
+			}
+			seen[bucket] = struct{}{}
+			buckets = append(buckets, bucket)
+		}
+		return nil
+	})
+	return buckets, err
+}
+
 // RebuildMemoryFTSIndex rebuilds a memory bucket's inverted (mem:fts:) index
 // from stored content, deleting stale keys first. Memory FTS uses its own
 // mem:fts: prefix namespace, separate from collection fts:, so this cannot be
@@ -611,7 +636,7 @@ func deleteBucketMemoryFTSTxn(tx KVTxn, bucketID string) error {
 
 func (s *BadgerStore) loadMemory(tx KVTxn, memoryID string) (*types.MemoryRecord, error) {
 	// Look up bucket ID via index.
-	idxKey := []byte(fmt.Sprintf("mem:idx:%s", memoryID))
+	idxKey := []byte(fmt.Sprintf(memIdxPrefix+"%s", memoryID))
 	idxVal, err := tx.Get(idxKey)
 	if err != nil {
 		if err == ErrKVNotFound {
@@ -1013,7 +1038,7 @@ func (s *BadgerStore) memoryBucketID(memoryID string) (string, error) {
 }
 
 func extractBucketIDFromMemoryID(tx KVTxn, memoryID string) (string, error) {
-	idxKey := []byte(fmt.Sprintf("mem:idx:%s", memoryID))
+	idxKey := []byte(fmt.Sprintf(memIdxPrefix+"%s", memoryID))
 	val, err := tx.Get(idxKey)
 	if err != nil {
 		return "", err

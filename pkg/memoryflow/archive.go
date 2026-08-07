@@ -23,6 +23,10 @@ const (
 // unreachable from this Service).
 var ErrArchiverUnavailable = errors.New("memoryflow: weak-memory archiving unavailable on this DB")
 
+// ErrEnumeratorUnavailable is returned by EnumMemoryBuckets when the db does not
+// implement MemoryBucketEnumerator (so bucket enumeration is unreachable).
+var ErrEnumeratorUnavailable = errors.New("memoryflow: memory bucket enumeration unavailable on this DB")
+
 // ArchiveTarget names a user scope:namespace bucket the auto-archiver should
 // maintain on its background timer.
 type ArchiveTarget struct {
@@ -149,6 +153,20 @@ func (s *Service) ArchiveWeakMemories(ctx context.Context, userID, namespace str
 		opts.MaxIdle = ArchiveDefaultMaxIdle
 	}
 	return archiver.ArchiveWeakMemoriesUser(userID, namespace, opts)
+}
+
+// EnumMemoryBuckets returns every memory bucket that currently holds at least
+// one memory (deduplicated, across scopes/users/namespaces). This is the "what
+// exists" complement to the explicit ArchiveTarget list the auto-archiver
+// requires; a caller can enumerate and then archive each bucket. Requires the db
+// to implement MemoryBucketEnumerator; returns ErrEnumeratorUnavailable
+// otherwise.
+func (s *Service) EnumMemoryBuckets() ([]string, error) {
+	enumerator, ok := s.db.(MemoryBucketEnumerator)
+	if !ok {
+		return nil, ErrEnumeratorUnavailable
+	}
+	return enumerator.EnumMemoryBuckets()
 }
 
 // OnAutoArchive registers a callback fired after each successful automatic

@@ -68,3 +68,40 @@ func TestArchiveWeakMemoriesUser_ArchivesWeakLongIdle(t *testing.T) {
 		}
 	}
 }
+
+// TestEnumMemoryBuckets_Facade verifies the DB facade forwards bucket
+// enumeration to the store: saving memories across distinct scope/user/namespace
+// buckets surfaces exactly those buckets, deduplicated.
+func TestEnumMemoryBuckets_Facade(t *testing.T) {
+	db := testDB(t)
+	defer db.Close()
+
+	for _, req := range []types.MemorySaveRequest{
+		{UserID: "u1", Namespace: "diary", Content: "a"},
+		{UserID: "u1", Namespace: "diary", Content: "b"}, // same bucket as above
+		{UserID: "u1", Namespace: "notes", Content: "c"},
+		{Scope: types.MemoryScopeGlobal, Content: "d"},
+	} {
+		if _, err := db.SaveMemory(req); err != nil {
+			t.Fatalf("save memory: %v", err)
+		}
+	}
+
+	buckets, err := db.EnumMemoryBuckets()
+	if err != nil {
+		t.Fatalf("EnumMemoryBuckets: %v", err)
+	}
+	want := map[string]bool{
+		"memory:user:u1:diary":  true,
+		"memory:user:u1:notes":  true,
+		"memory:global:default": true,
+	}
+	if len(buckets) != len(want) {
+		t.Fatalf("EnumMemoryBuckets returned %d buckets %v, want %d", len(buckets), buckets, len(want))
+	}
+	for _, b := range buckets {
+		if !want[b] {
+			t.Errorf("unexpected bucket %q in %v", b, buckets)
+		}
+	}
+}

@@ -73,3 +73,12 @@ func (db *DB) ArchiveWeakMemoriesUser(userID, namespace string, opts store.Archi
 	bucketID := "memory:user:" + userID + ":" + namespace
 	return db.store_.ArchiveWeakMemories(bucketID, opts)
 }
+
+// EnumMemoryBuckets returns every memory bucket that currently holds at least
+// one memory (deduplicated, across all scopes/users/namespaces). Together with
+// ArchiveWeakMemoriesUser / the store-level archive primitive this lets a caller
+// enumerate what exists and maintain it, e.g. loop over the returned bucket IDs
+// to archive each one. Order is unspecified.
+func (db *DB) EnumMemoryBuckets() ([]string, error) {
+	return db.store_.EnumMemoryBuckets()
+}

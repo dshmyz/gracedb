@@ -365,3 +365,44 @@ func searchStrengthScore(t *testing.T, s *BadgerStore, id string) float64 {
 	t.Fatalf("memory %s not found in search results", id)
 	return 0
 }
+
+// TestEnumMemoryBuckets_ReturnsUniqueBuckets verifies that EnumMemoryBuckets
+// discovers every bucket that actually holds memories (across scope/user/
+// namespace), de-duplicated — the complement of ArchiveWeakMemories' explicit
+// bucket list, and the capability the memoryflow auto-archiver previously could
+// not reach.
+func TestEnumMemoryBuckets_ReturnsUniqueBuckets(t *testing.T) {
+	s := newTestStore(t)
+
+	// Three distinct buckets: two user buckets plus one default-namespace user
+	// bucket that resolves to "memory:user:u2:default".
+	for _, req := range []types.MemorySaveRequest{
+		{UserID: "u1", Namespace: "diary", Content: "memory in user:u1:diary"},
+		{UserID: "u1", Namespace: "diary", Content: "second in the same bucket"},
+		{UserID: "u1", Namespace: "notes", Content: "memory in user:u1:notes"},
+		{UserID: "u2", Content: "memory in user:u2:default namespace"},
+	} {
+		if _, err := s.SaveMemory(req); err != nil {
+			t.Fatalf("save memory: %v", err)
+		}
+	}
+
+	buckets, err := s.EnumMemoryBuckets()
+	if err != nil {
+		t.Fatalf("EnumMemoryBuckets: %v", err)
+	}
+	want := map[string]bool{
+		"memory:user:u1:diary":   true,
+		"memory:user:u1:notes":   true,
+		"memory:user:u2:default": true,
+	}
+	if len(buckets) != len(want) {
+		t.Fatalf("EnumMemoryBuckets returned %d buckets %v, want %d %v",
+			len(buckets), buckets, len(want), want)
+	}
+	for _, b := range buckets {
+		if !want[b] {
+			t.Errorf("unexpected bucket %q in %v", b, buckets)
+		}
+	}
+}

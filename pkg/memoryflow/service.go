@@ -35,6 +35,14 @@ type MemoryArchiver interface {
 	ArchiveWeakMemoriesUser(userID, namespace string, opts store.ArchiveOptions) (int, error)
 }
 
+// MemoryBucketEnumerator, implemented by the gracedb DB facade, lets the service
+// discover every memory bucket that currently holds memories. Like MemoryArchiver
+// it is an optional capability resolved by type assertion; a db without it makes
+// EnumMemoryBuckets return ErrEnumeratorUnavailable.
+type MemoryBucketEnumerator interface {
+	EnumMemoryBuckets() ([]string, error)
+}
+
 // Service orchestrates memory workflow operations.
 type Service struct {
 	db        DBInterface

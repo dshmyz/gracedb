@@ -211,3 +211,41 @@ func TestWithArchive_NotArchiverNoTimer(t *testing.T) {
 	defer svc.Close()
 	time.Sleep(30 * time.Millisecond) // would panic if the timer tried to archive
 }
+
+// enumeratingDB wraps fakeDB and adds the MemoryBucketEnumerator capability.
+type enumeratingDB struct {
+	*fakeDB
+	buckets []string
+	err     error
+}
+
+func (e *enumeratingDB) EnumMemoryBuckets() ([]string, error) {
+	return e.buckets, e.err
+}
+
+// TestEnumMemoryBuckets_Delegates returns the enumerated buckets from the db.
+func TestEnumMemoryBuckets_Delegates(t *testing.T) {
+	db := &enumeratingDB{
+		fakeDB:  newFakeDB(),
+		buckets: []string{"memory:user:u1:diary", "memory:user:u1:notes"},
+	}
+	svc := New(db, nil, nil)
+	got, err := svc.EnumMemoryBuckets()
+	if err != nil {
+		t.Fatalf("EnumMemoryBuckets failed: %v", err)
+	}
+	if len(got) != 2 || got[0] != "memory:user:u1:diary" || got[1] != "memory:user:u1:notes" {
+		t.Errorf("expected the two buckets, got %v", got)
+	}
+}
+
+// TestEnumMemoryBuckets_NotEnumerator degrades when the db does not implement
+// MemoryBucketEnumerator.
+func TestEnumMemoryBuckets_NotEnumerator(t *testing.T) {
+	db := newFakeDB() // plain fakeDB has no EnumMemoryBuckets
+	svc := New(db, nil, nil)
+	_, err := svc.EnumMemoryBuckets()
+	if err != ErrEnumeratorUnavailable {
+		t.Fatalf("expected ErrEnumeratorUnavailable, got %v", err)
+	}
+}
