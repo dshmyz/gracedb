@@ -52,6 +52,13 @@ db, _ := gdb.Open("./data",
 | 2 | `WithMemoryStrengthConfig`（DB 级） | 整个 DB 的默认曲线 |
 | 3 | 内置默认常量 | `MemoryStrengthDecayHalfLife` 等 |
 
+**运行时热更新**（无需重启）：遗忘速度是典型的"运营期才想调"的参数，可直接在运行中换曲线，立即对后续召回/归档评分生效：
+
+```go
+db.SetMemoryStrengthConfig(&types.StrengthConfig{DecayHalfLife: 48 * time.Hour}) // 调慢遗忘
+db.SetMemoryStrengthConfig(nil)                                                  // 恢复默认曲线
+```
+
 **拿强度分**（自行计算或做排序）：
 
 ```go

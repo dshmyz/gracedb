@@ -500,4 +500,24 @@ func memoryStrengthScore(t *testing.T, db *DB, id string) float64 {
 	return 0
 }
 
+// TestDB_SetMemoryStrengthConfig_HotUpdate verifies running re-tune through the
+// DB facade: the same memory scores weaker immediately after switching to an
+// ultra-short half-life, without reopening.
+func TestDB_SetMemoryStrengthConfig_HotUpdate(t *testing.T) {
+	db := testDB(t)
+	rec, err := db.SaveMemory(types.MemorySaveRequest{
+		UserID: "u", Namespace: "ns", Content: "hot update", Importance: 0.8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := memoryStrengthScore(t, db, rec.ID)
+	db.SetMemoryStrengthConfig(&types.StrengthConfig{DecayHalfLife: time.Nanosecond})
+	after := memoryStrengthScore(t, db, rec.ID)
+	if after >= before {
+		t.Errorf("hot update should weaken the same memory, before=%v after=%v", before, after)
+	}
+}
+
 var _ types.Embedder = topicEmbedder{}

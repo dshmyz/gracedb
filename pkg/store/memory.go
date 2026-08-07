@@ -384,7 +384,7 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 			continue
 		}
 		recencyScore := memoryRecencyScore(rec, now, memoryRecencyHalfLife(req))
-		score.strengthScore = rec.StrengthWith(now, s.strengthCfg)
+		score.strengthScore = rec.StrengthWith(now, s.getStrengthCfg())
 		score.importanceScore = clamp01(rec.Importance)
 		score.recencyScore = recencyScore
 		score.finalScore = score.semanticScore*weights.semantic +
@@ -463,7 +463,7 @@ func (s *BadgerStore) listBucketMemories(req types.MemorySearchRequest, bucketID
 		if rec.Archived && !req.IncludeArchived {
 			continue
 		}
-		strength := rec.StrengthWith(now, s.strengthCfg)
+		strength := rec.StrengthWith(now, s.getStrengthCfg())
 		recency := memoryRecencyScore(rec, now, halfLife)
 		score := strength*weights.importance + recency*weights.recency
 		cands = append(cands, candidate{record: rec, strength: strength, score: score})
@@ -1219,7 +1219,7 @@ func (s *BadgerStore) ArchiveWeakMemories(bucketID string, opts ArchiveOptions) 
 		if rec.Archived { // already archived
 			continue
 		}
-		if rec.StrengthWith(now, s.strengthCfg) >= threshold {
+		if rec.StrengthWith(now, s.getStrengthCfg()) >= threshold {
 			continue // strong enough to keep
 		}
 		idle := now.Sub(rec.CreatedAt)

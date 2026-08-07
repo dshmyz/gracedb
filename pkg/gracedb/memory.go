@@ -52,3 +52,10 @@ func (db *DB) SearchMemory(req types.MemorySearchRequest) (*types.MemorySearchRe
 	}
 	return db.store_.SearchMemory(req)
 }
+
+// SetMemoryStrengthConfig re-tunes the memory strength (forgetting) curve on the
+// live database, taking effect immediately for all subsequent memory scoring.
+// A nil cfg restores the default curve. Safe to call concurrently with reads.
+func (db *DB) SetMemoryStrengthConfig(sc *types.StrengthConfig) {
+	db.store_.SetMemoryStrengthConfig(sc)
+}

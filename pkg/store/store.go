@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -24,8 +25,10 @@ type BadgerStore struct {
 	idxTypes      []string // multi-index types
 
 	// strengthCfg tunes the memory strength (forgetting) curve for store-level
-	// scoring. nil means the default curve.
-	strengthCfg *types.StrengthConfig
+	// scoring. nil means the default curve. Stored in an atomic.Pointer so it can
+	// be hot-updated on a live store (SetMemoryStrengthConfig) without racing
+	// concurrent readers on the search/archive paths.
+	strengthCfg atomic.Pointer[types.StrengthConfig]
 
 	// Graceful shutdown
 	closeMu sync.RWMutex
@@ -56,15 +59,29 @@ func New(cfg *types.Config) (*BadgerStore, error) {
 		idxType = "flat"
 	}
 
-	return &BadgerStore{
+	st := &BadgerStore{
 		db:            db,
 		config:        cfg,
 		indexes:       make(map[string]index.Index),
 		memoryIndexes: make(map[string]index.Index),
 		idxType:       idxType,
 		idxTypes:      cfg.IndexTypes,
-		strengthCfg:   cfg.StrengthConfig,
-	}, nil
+	}
+	st.SetMemoryStrengthConfig(cfg.StrengthConfig)
+	return st, nil
+}
+
+// SetMemoryStrengthConfig re-tunes the memory strength (forgetting) curve on a
+// live store. It takes effect immediately for all subsequent store-level
+// strength scoring (search ranking and weak-memory archival); a nil cfg restores
+// the default curve. Safe to call concurrently with reads.
+func (s *BadgerStore) SetMemoryStrengthConfig(cfg *types.StrengthConfig) {
+	s.strengthCfg.Store(cfg)
+}
+
+// getStrengthCfg returns the current strength curve, or nil for the default.
+func (s *BadgerStore) getStrengthCfg() *types.StrengthConfig {
+	return s.strengthCfg.Load()
 }
 
 // Close drains in-flight operations and closes the Badger database.

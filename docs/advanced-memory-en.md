@@ -50,6 +50,13 @@ db, _ := gdb.Open("./data",
 | 2 | `WithMemoryStrengthConfig` (DB-level) | the whole DB's default curve |
 | 3 | built-in defaults | `MemoryStrengthDecayHalfLife` etc. |
 
+**Runtime hot-update** (no restart): forgetting speed is the kind of parameter you tune during operations, so you can swap the curve live and it takes effect on all subsequent recall/archival scoring immediately:
+
+```go
+db.SetMemoryStrengthConfig(&types.StrengthConfig{DecayHalfLife: 48 * time.Hour}) // slow forgetting
+db.SetMemoryStrengthConfig(nil)                                                  // restore default curve
+```
+
 **Get a strength score** (for your own math or ordering):
 
 ```go
