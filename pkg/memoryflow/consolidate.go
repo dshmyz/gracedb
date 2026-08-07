@@ -111,6 +111,132 @@ func consolidateDefaults(opts ConsolidateOptions) ConsolidateOptions {
 	return opts
 }
 
+// mergeConsolidationConfig overlays an explicit per-call ConsolateOptions on top
+// of the Service's configured default consolidation config. Fields left zero in
+// perCall inherit from the service config, so an auto-trigger call (which passes
+// a zero opts) picks up the service's full strategy. A nil service config means
+// perCall is used verbatim (nothing to merge).
+func mergeConsolidationConfig(service *ConsolidateOptions, perCall ConsolidateOptions) ConsolidateOptions {
+	if service == nil {
+		return perCall
+	}
+	out := perCall
+	if out.SimilarityThreshold <= 0 {
+		out.SimilarityThreshold = service.SimilarityThreshold
+	}
+	if out.MinClusterSize <= 0 {
+		out.MinClusterSize = service.MinClusterSize
+	}
+	if !out.ReplaceOriginals {
+		out.ReplaceOriginals = service.ReplaceOriginals
+	}
+	if out.MainBy == "" {
+		out.MainBy = service.MainBy
+	}
+	if out.MainSelector == nil {
+		out.MainSelector = service.MainSelector
+	}
+	if out.MergeSeparator == "" {
+		out.MergeSeparator = service.MergeSeparator
+	}
+	if out.Deduplicate == nil {
+		out.Deduplicate = service.Deduplicate
+	}
+	if out.ContentMerger == nil {
+		out.ContentMerger = service.ContentMerger
+	}
+	if out.MetadataMerger == nil {
+		out.MetadataMerger = service.MetadataMerger
+	}
+	if out.MaxClusterSize <= 0 {
+		out.MaxClusterSize = service.MaxClusterSize
+	}
+	if out.Clusterer == nil {
+		out.Clusterer = service.Clusterer
+	}
+	if !out.Trigger.Enabled {
+		out.Trigger = service.Trigger
+	}
+	return out
+}
+
+// bumpPendingWrites records a successfully-written memory for the write-count
+// auto-trigger.
+func (s *Service) bumpPendingWrites() {
+	s.autoMu.Lock()
+	s.pendingWrites++
+	s.autoMu.Unlock()
+}
+
+// maybeAutoConsolidate runs an automatic consolidation for a scope:namespace
+// bucket when the configured trigger says so and the throttle window has
+// passed. Failures are swallowed: consolidation is a background enhancement and
+// must never fail the write path that invoked it.
+func (s *Service) maybeAutoConsolidate(ctx context.Context, userID, scope, namespace, event string) {
+	s.autoMu.Lock()
+	if s.consol == nil || !s.consol.Trigger.Enabled {
+		s.autoMu.Unlock()
+		return
+	}
+	now := s.nowFunc()
+	key := scope + ":" + namespace
+	if last, ok := s.lastConsolidation[key]; ok && now.Sub(last) < autoConsolidateThrottle {
+		s.autoMu.Unlock()
+		return // throttled
+	}
+	trig := s.consol.Trigger
+	afterWritesMet := trig.AfterWrites > 0 && s.pendingWrites >= uint64(trig.AfterWrites)
+	if !triggerFires(trig, event, afterWritesMet) {
+		s.autoMu.Unlock()
+		return
+	}
+	s.autoRuns++
+	s.autoMu.Unlock()
+
+	// Zero opts merges the service config inside ConsolidateMemories.
+	if _, err := s.ConsolidateMemories(ctx, userID, namespace, ConsolidateOptions{}); err != nil {
+		return // swallow: consolidation must not fail the write path
+	}
+
+	s.autoMu.Lock()
+	s.pendingWrites = 0
+	if s.lastConsolidation == nil {
+		s.lastConsolidation = make(map[string]time.Time)
+	}
+	s.lastConsolidation[key] = s.nowFunc()
+	s.autoMu.Unlock()
+}
+
+// triggerFires reports whether a trigger config wants consolidation for the
+// given write event and write-count state.
+//
+// Event and write-count are independent triggers: with On non-empty, the named
+// events fire; with AfterWrites > 0, that many writes fire. If neither is
+// expressed (empty On and AfterWrites <= 0), every supported event fires as a
+// sensible default for Enabled=true.
+func triggerFires(trig AutoTrigger, event string, afterWritesMet bool) bool {
+	if !trig.Enabled {
+		return false
+	}
+	eventFires := false
+	if len(trig.On) > 0 {
+		for _, e := range trig.On {
+			if e == event {
+				eventFires = true
+				break
+			}
+		}
+	} else if trig.AfterWrites <= 0 {
+		// No preference expressed: enable events-by-default.
+		eventFires = true
+	}
+	countFires := trig.AfterWrites > 0 && afterWritesMet
+	return eventFires || countFires
+}
+
+// supportedAutoEvents lists the events that can appear in AutoTrigger.On.
+var supportedAutoEvents = map[string]bool{"ingest": true, "close": true, "diary": true}
+
 // sortByID orders records by their ID, ascending, as a deterministic tiebreaker
 // for every built-in main-memory selector.
 func sortByID(cluster []*types.MemoryRecord) {
@@ -214,6 +340,7 @@ func resolveMainPicker(opts ConsolidateOptions) func(cluster []*types.MemoryReco
 // sub-memories are kept and flagged; in hard mode they are deleted and the main
 // memory absorbs their content.
 func (s *Service) ConsolidateMemories(ctx context.Context, userID, namespace string, opts ConsolidateOptions) (*ConsolidateResult, error) {
+	opts = mergeConsolidationConfig(s.consol, opts)
 	opts = consolidateDefaults(opts)
 
 	resp, err := s.db.SearchMemory(types.MemorySearchRequest{

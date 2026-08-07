@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dshmyz/gracedb/pkg/types"
@@ -30,7 +31,23 @@ type Service struct {
 	extractor SessionExtractor
 	policy    PromotionPolicy
 	strategy  RecallStrategy
+
+	// consol, when non-nil, supplies default consolidation config (injected via
+	// WithConsolidation). It enables optional automatic consolidation.
+	consol *ConsolidateOptions
+
+	// Auto-trigger bookkeeping. Guarded by autoMu.
+	autoMu            sync.Mutex
+	pendingWrites     uint64
+	lastConsolidation map[string]time.Time // key: scope + ":" + namespace
+	autoRuns          uint64               // counters runs (for tests)
+	nowFunc           func() time.Time     // injectable clock for tests
 }
+
+// autoConsolidateThrottle is the minimum gap between automatic consolidations
+// of the same scope:namespace bucket, preventing rapid write bursts from
+// triggering a full cluster+merge on every event.
+const autoConsolidateThrottle = time.Minute
 
 // New creates a memoryflow service.
 func New(db DBInterface, planner QueryPlanner, extractor SessionExtractor, opts ...Option) *Service {
@@ -40,6 +57,7 @@ func New(db DBInterface, planner QueryPlanner, extractor SessionExtractor, opts 
 		extractor: extractor,
 		policy:    &defaultPolicy{},
 		strategy:  &PassthroughRecallStrategy{},
+		nowFunc:   time.Now,
 	}
 	for _, opt := range opts {
 		opt(svc)
@@ -61,6 +79,15 @@ func WithPromotionPolicy(p PromotionPolicy) Option {
 func WithRecallStrategy(s RecallStrategy) Option {
 	return func(svc *Service) {
 		svc.strategy = s
+	}
+}
+
+// WithConsolidation sets the memory-consolidation strategy and, when its
+// Trigger.Enabled is true, enables automatic consolidation on service write
+// events. A zero cfg is stored as-is (no auto-trigger by default).
+func WithConsolidation(cfg ConsolidateOptions) Option {
+	return func(svc *Service) {
+		svc.consol = &cfg
 	}
 }
 
@@ -110,9 +137,15 @@ func (s *Service) IngestTranscript(ctx context.Context, req IngestTranscriptRequ
 			if err != nil {
 				return nil, fmt.Errorf("save episode: %w", err)
 			}
+			s.bumpPendingWrites()
 			memoryIDs = append(memoryIDs, record.ID)
 			exchange = nil
 		}
+	}
+
+	// Auto-consolidate this bucket if configured (throttled, best-effort).
+	if len(memoryIDs) > 0 {
+		s.maybeAutoConsolidate(ctx, req.Transcript.UserID, scope, namespace, "ingest")
 	}
 
 	return &IngestTranscriptResponse{
@@ -306,6 +339,16 @@ func (s *Service) CloseSession(ctx context.Context, req CloseSessionRequest) (*C
 	if err != nil {
 		return nil, err
 	}
+	// Auto-consolidate the "close" event for this session's bucket.
+	scope := req.Scope
+	if scope == "" {
+		scope = types.MemoryScopeSession
+	}
+	namespace := req.Namespace
+	if namespace == "" {
+		namespace = "assistant"
+	}
+	s.maybeAutoConsolidate(ctx, req.Transcript.UserID, scope, namespace, "close")
 
 	// Promote knowledge if requested.
 	if req.Promote && s.extractor != nil {
@@ -367,7 +410,7 @@ func (s *Service) AddDiaryEntry(ctx context.Context, req DiaryEntryRequest) (*ty
 		entryID = fmt.Sprintf("diary:%s:%d", req.SessionID, time.Now().UnixNano())
 	}
 
-	return s.db.SaveMemory(types.MemorySaveRequest{
+	record, err := s.db.SaveMemory(types.MemorySaveRequest{
 		MemoryID:   entryID,
 		UserID:     req.UserID,
 		SessionID:  req.SessionID,
@@ -378,6 +421,12 @@ func (s *Service) AddDiaryEntry(ctx context.Context, req DiaryEntryRequest) (*ty
 		Metadata:   req.Metadata,
 		Importance: req.Importance,
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.bumpPendingWrites()
+	s.maybeAutoConsolidate(context.Background(), req.UserID, scope, namespace, "diary")
+	return record, nil
 }
 
 // ListDiaryEntries lists diary entries.

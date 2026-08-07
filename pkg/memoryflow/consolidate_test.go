@@ -12,7 +12,8 @@ import (
 // fakeDB is a minimal in-memory DBInterface implementation for testing
 // consolidation logic without a real Badger store.
 type fakeDB struct {
-	records map[string]*types.MemoryRecord
+	records   map[string]*types.MemoryRecord
+	searchErr error // when non-nil, SearchMemory returns it (to simulate failures)
 }
 
 func newFakeDB() *fakeDB {
@@ -76,6 +77,9 @@ func (f *fakeDB) DeleteMemory(id string) error {
 }
 
 func (f *fakeDB) SearchMemory(req types.MemorySearchRequest) (*types.MemorySearchResponse, error) {
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
 	var hits []types.MemorySearchHit
 	for _, r := range f.records {
 		if r.UserID == req.UserID && r.Namespace == req.Namespace {
