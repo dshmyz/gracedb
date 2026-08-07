@@ -29,7 +29,7 @@ OpenTelemetry hooks.
 |------|---------------|
 | LLM-driven entity extraction | Built-in extraction is heuristic; callers can inject LLM extractors. |
 | LLM Reflect | Built-in reflection is rule-based; callers can inject LLM reflectors. |
-| SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, OFFSET, LIMIT, and `{...} UNION {...}` alternation; `OPTIONAL { }` left-outer-join groups. Full SPARQL 1.1 (aggregates, subqueries) is not yet supported. |
+| SPARQL | SELECT/ASK with FILTER (comparison), ORDER BY, OFFSET, LIMIT, `{...} UNION {...}` alternation, `OPTIONAL { }` left-outer-join groups, `GROUP BY` with seven aggregate functions (`COUNT/SUM/MIN/MAX/AVG/GROUP_CONCAT/SAMPLE`), `AS` alias projection and `HAVING` group filtering. Full SPARQL 1.1 (aggregates over subqueries, federated queries, etc.) is not yet supported. |
 | GraphRAG workflows | Useful pipeline primitives, not a full managed RAG product. |
 | Index recovery | Stored vectors are durable and searchable after reopen; indexes load lazily on first search (from snapshot or rebuilt from vectors), auto-rebuilding from vectors if a snapshot is corrupt; production deployments should still add crash/recovery validation for their workload. |
 
@@ -52,7 +52,7 @@ OpenTelemetry hooks.
 - **Knowledge Storage** — auto-chunking + FTS indexing + document-level aggregation
 - **Agent Memory** — scope/namespace/TTL isolation with semantic + lexical hybrid retrieval
 - **Property Graph** — node/edge CRUD, BFS/DFS/shortest path traversal
-- **RDF/SPARQL** — N-Triples import/export, SPARQL SELECT/ASK, RDFS inference, SHACL validation
+- **RDF/SPARQL** — N-Triples import/export, SPARQL SELECT/ASK, GROUP BY aggregation, RDFS inference, SHACL validation
 - **GraphRAG Toolbox** — 9 built-in tools for LLM orchestration
 - **MCP Service** — full Model Context Protocol server (tools + resources + prompts + capability negotiation), stdio transport
 - **Backup/Restore** — protocol-agnostic snapshot, restorable across storage engines
@@ -243,6 +243,12 @@ top, _ := rdf.SPARQLSelect(
 
 // ASK query
 exists, _ := rdf.SPARQLAsk(`ASK WHERE { <http://example.org/person/1> ?p ?o . }`)
+
+// GROUP BY aggregation: count items per type, keep groups with count > 1
+counts, _ := rdf.SPARQLSelect(`
+    SELECT ?type (COUNT(?item) AS ?c) WHERE {
+      ?item <http://ex.com/type> ?type
+    } GROUP BY ?type HAVING (COUNT(?item) > 1)`)
 ```
 
 ### Ontology Management

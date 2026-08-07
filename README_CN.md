@@ -16,7 +16,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 |------|----------|
 | LLM 驱动实体提取 | 内置为规则/启发式实现，调用方可注入 LLM extractor。 |
 | LLM Reflect | 内置为规则版，调用方可注入 LLM reflector。 |
-| SPARQL | SELECT/ASK 支持 FILTER（比较）、ORDER BY、OFFSET、LIMIT、`{...} UNION {...}` 析取与 `OPTIONAL { }` 左外连接组；尚不支持完整 SPARQL 1.1（聚合、子查询等）。 |
+| SPARQL | SELECT/ASK 支持 FILTER（比较）、ORDER BY、OFFSET、LIMIT、`{...} UNION {...}` 析取与 `OPTIONAL { }` 左外连接组、`GROUP BY` 及 7 个聚合函数（`COUNT/SUM/MIN/MAX/AVG/GROUP_CONCAT/SAMPLE`）、`AS` 别名投影与 `HAVING` 组过滤；尚不支持完整 SPARQL 1.1（子查询内聚合、联邦查询等）。 |
 | GraphRAG 工作流 | 提供可组合流水线原语，不是完整托管 RAG 产品。 |
 | 索引恢复 | 向量持久化后重启可检索；索引首次搜索时惰性加载（快照或从向量重建），快照损坏时自动从向量重建；生产场景仍建议按负载补充崩溃/恢复验证。 |
 
@@ -40,7 +40,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 - **知识存储** — 自动分块 + FTS 索引 + 按文档聚合检索
 - **Agent Memory** — scope/namespace/TTL 隔离，支持语义 + 词法混合检索
 - **属性图** — 节点/边 CRUD，BFS/DFS/最短路径遍历
-- **RDF/SPARQL** — N-Triples 导入导出，SPARQL SELECT/ASK，RDFS 推理，SHACL 验证
+- **RDF/SPARQL** — N-Triples 导入导出，SPARQL SELECT/ASK，GROUP BY 聚合，RDFS 推理，SHACL 验证
 - **GraphRAG 工具集** — 9 个开箱即用工具，供 LLM 编排调用
 - **MCP 服务** — 完整 Model Context Protocol 服务器（工具 + 资源 + 提示词 + 能力协商），stdio 传输
 - **备份/恢复** — Badger native 全量备份
@@ -209,6 +209,12 @@ results, _ := rdf.SPARQLSelect(`SELECT ?s ?p ?o WHERE { ?s ?p ?o . }`)
 // 解决方案修饰符：FILTER、ORDER BY、LIMIT
 top, _ := rdf.SPARQLSelect(
     `SELECT ?person ?name WHERE { ?person <http://schema.org/name> ?name FILTER(?name >= "A") } ORDER BY DESC(?name) LIMIT 3`)
+
+// GROUP BY 聚合：按类型分组计数，HAVING 只保留计数 > 1 的组
+counts, _ := rdf.SPARQLSelect(`
+    SELECT ?type (COUNT(?item) AS ?c) WHERE {
+      ?item <http://ex.com/type> ?type
+    } GROUP BY ?type HAVING (COUNT(?item) > 1)`)
 ```
 
 ### Ontology 管理
