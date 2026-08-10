@@ -63,7 +63,7 @@ func (r *BM25Reranker) Rerank(query string, candidates []types.ScoredEmbedding) 
 			if n == 0 {
 				n = 1
 			}
-			idf := math.Log(float64(len(candidates)-n+1)/float64(n) + 1)
+			idf := math.Log((float64(len(candidates))-float64(n)+0.5)/(float64(n)+0.5) + 1)
 
 			score += tf * idf
 		}
@@ -122,7 +122,7 @@ func (r *CosineReranker) Rerank(query string, candidates []types.ScoredEmbedding
 		if queryNorm > 0 && docNorm > 0 {
 			sim = dot / (queryNorm * docNorm)
 		}
-		candidates[i].Score = float32(sim)
+		candidates[i].Score = float32(float64(candidates[i].Score)*0.5 + sim*0.5)
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -208,7 +208,7 @@ func RRFFusion(vectorResults, ftsResults []types.ScoredEmbedding, opts RRFFusion
 
 	// Apply diversity: promote underrepresented sources.
 	if opts.DiversityLambda > 0 && len(vectorResults) > 0 && len(ftsResults) > 0 {
-		order = diversifyResults(order, scores, idToResult, opts.DiversityLambda)
+		order = diversifyResults(order, scores, idToResult, opts.DiversityLambda, len(vectorResults), len(ftsResults))
 	}
 
 	var results []types.ScoredEmbedding
@@ -223,36 +223,44 @@ func RRFFusion(vectorResults, ftsResults []types.ScoredEmbedding, opts RRFFusion
 	return results
 }
 
-func diversifyResults(order []string, scores map[string]float32, idToResult map[string]*types.ScoredEmbedding, lambda float64) []string {
+func diversifyResults(order []string, scores map[string]float32, idToResult map[string]*types.ScoredEmbedding, lambda float64, vectorCount, ftsCount int) []string {
 	if len(order) <= 2 {
 		return order
 	}
 
-	// Track which "source" each result came from (vector vs fts primary).
-	var result []string
-	vectorCount, ftsCount := 0, 0
-	total := float64(len(order))
+	// Partition into vector-primary and FTS-primary results using the known
+	// counts from the caller. Within each group, preserve score-sorted order.
+	vectorGroup := order[:vectorCount]
+	ftsGroup := order[vectorCount:]
+	_ = ftsCount // validated by caller
 
-	for _, id := range order {
-		r := idToResult[id]
-		if r == nil {
+	// lambda controls the blend ratio: 0 = pure score order, 1 = full interleaving.
+	// weight = 1/(1+lambda) is the probability of picking from vectorGroup at each step.
+	weight := 1.0 / (1.0 + lambda)
+
+	vi, fi := 0, 0
+	var result []string
+	for vi < len(vectorGroup) || fi < len(ftsGroup) {
+		if vi >= len(vectorGroup) {
+			result = append(result, ftsGroup[fi])
+			fi++
 			continue
 		}
-		// Simple heuristic: if the ID has high vector score, it's vector-primary.
-		// We use a round-robin with diversity lambda as the blend ratio.
-		if lambda > 0.5 && ftsCount < len(order)/2 {
-			// Prefer fts to balance.
+		if fi >= len(ftsGroup) {
+			result = append(result, vectorGroup[vi])
+			vi++
+			continue
 		}
-		result = append(result, id)
-		if r.Vector != nil {
-			vectorCount++
+		// Interleave: pick from the group that is relatively under-represented.
+		vShare := float64(vi+1) / float64(vi+fi+2)
+		if vShare < weight {
+			result = append(result, vectorGroup[vi])
+			vi++
 		} else {
-			ftsCount++
+			result = append(result, ftsGroup[fi])
+			fi++
 		}
 	}
-	_ = vectorCount
-	_ = ftsCount
-	_ = total
 
 	return result
 }

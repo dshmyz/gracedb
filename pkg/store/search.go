@@ -52,8 +52,8 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 		}
 	}
 
-	if useText && opts.Collection != "" {
-		ftsResults, err = s.SearchFTSWithContent(collectionID, opts.Collection, opts.TopK)
+	if useText && opts.QueryText != "" {
+		ftsResults, err = s.SearchFTSWithContent(collectionID, opts.QueryText, opts.TopK)
 		if err != nil {
 			return nil, err
 		}

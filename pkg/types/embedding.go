@@ -41,7 +41,7 @@ type SearchOptions struct {
 	MetadataExists []string
 	// DocID filters results to a specific document ID.
 	DocID string
-	// QueryText is the original text query, used by Reranker for cross-encoding.
+	// QueryText is the original text query, used by FTS search and Reranker.
 	QueryText string
 	// Reranker applies secondary re-ranking after initial retrieval. Nil = skip.
 	Reranker Reranker
