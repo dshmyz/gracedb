@@ -19,6 +19,9 @@ type DB struct {
 	store_     *store.BadgerStore
 	embedderMu sync.RWMutex
 	embedder   types.Embedder
+	// embedderModelOverride is Config.EmbedderModel: an explicit model
+	// identifier that takes precedence over an embedder's ModelID().
+	embedderModelOverride string
 	// vectorDim is Config.VectorDim when fixed via WithVectorDim; 0 means the
 	// expected dimension is derived from the current embedder's Dimension().
 	vectorDim int
@@ -66,6 +69,17 @@ func WithEmbedder(e types.Embedder) Option {
 func WithVectorDim(dim int) Option {
 	return func(c *types.Config) {
 		c.VectorDim = dim
+	}
+}
+
+// WithEmbedderModel sets an explicit model identifier used for vector-space
+// validation. It takes precedence over an embedder implementing
+// types.ModelIdentifier, and is intended for embedders that cannot report a
+// model identity themselves. Data written under a different model is rejected
+// with types.ErrModelMismatch until migrated with the Reembed* APIs.
+func WithEmbedderModel(model string) Option {
+	return func(c *types.Config) {
+		c.EmbedderModel = model
 	}
 }
 
@@ -147,13 +161,15 @@ func Open(path string, opts ...Option) (*DB, error) {
 	}
 
 	db := &DB{
-		store_:    s,
-		embedder:  cfg.Embedder,
-		vectorDim: cfg.VectorDim,
-		graph_:    graph.NewGraphStore(s.KV()),
-		rdf_:      rdf.NewStore(s.KV()),
-		mcpCaps:   cfg.MCPCaps,
+		store_:                s,
+		embedder:              cfg.Embedder,
+		embedderModelOverride: cfg.EmbedderModel,
+		vectorDim:             cfg.VectorDim,
+		graph_:                graph.NewGraphStore(s.KV()),
+		rdf_:                  rdf.NewStore(s.KV()),
+		mcpCaps:               cfg.MCPCaps,
 	}
+	s.SetEmbedderModel(db.currentEmbedderModel())
 
 	// Start background memory cleanup.
 	s.StartMemoryCleanup(context.Background())
@@ -182,12 +198,13 @@ func (db *DB) HasEmbedder() bool {
 }
 
 // SetEmbedder hot-swaps the embedder used by text and memory operations on a
-// live database. When the new embedder's dimension differs from vectors already
-// stored in collections or memory buckets, subsequent writes and vector
-// searches return types.ErrDimensionMismatch until the existing data is
-// migrated with ReembedAll / ReembedCollection / ReembedMemoryBucket. Passing
-// nil disables the embedder. If the database was opened with WithVectorDim,
-// switching to an embedder with a different dimension is rejected.
+// live database. When the new embedder's dimension or model identity differs
+// from vectors already stored in collections or memory buckets, subsequent
+// writes and vector searches return types.ErrDimensionMismatch or
+// types.ErrModelMismatch until the existing data is migrated with ReembedAll /
+// ReembedCollection / ReembedMemoryBucket. Passing nil disables the embedder.
+// If the database was opened with WithVectorDim, switching to an embedder with
+// a different dimension is rejected.
 func (db *DB) SetEmbedder(e types.Embedder) error {
 	if e != nil && db.vectorDim > 0 && e.Dimension() > 0 && e.Dimension() != db.vectorDim {
 		return fmt.Errorf("%w: config vector dim %d does not match embedder dimension %d",
@@ -195,8 +212,39 @@ func (db *DB) SetEmbedder(e types.Embedder) error {
 	}
 	db.embedderMu.Lock()
 	db.embedder = e
+	model := db.modelForLocked()
 	db.embedderMu.Unlock()
+	db.store_.SetEmbedderModel(model)
 	return nil
+}
+
+// SetEmbedderModel changes the model identifier used for vector-space
+// validation on a live database (for embedders that do not implement
+// types.ModelIdentifier). Existing data recorded under another model is
+// rejected with types.ErrModelMismatch until migrated with the Reembed* APIs.
+func (db *DB) SetEmbedderModel(model string) {
+	db.embedderMu.Lock()
+	db.embedderModelOverride = model
+	resolved := db.modelForLocked()
+	db.embedderMu.Unlock()
+	db.store_.SetEmbedderModel(resolved)
+}
+
+// modelForLocked resolves the current model identifier; db.embedderMu must be held.
+func (db *DB) modelForLocked() string {
+	if db.embedderModelOverride != "" {
+		return db.embedderModelOverride
+	}
+	if e, ok := db.embedder.(types.ModelIdentifier); ok {
+		return e.ModelID()
+	}
+	return ""
+}
+
+func (db *DB) currentEmbedderModel() string {
+	db.embedderMu.RLock()
+	defer db.embedderMu.RUnlock()
+	return db.modelForLocked()
 }
 
 func (db *DB) getEmbedder() types.Embedder {

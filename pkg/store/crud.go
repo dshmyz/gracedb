@@ -54,6 +54,7 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 	defer s.mu.Unlock()
 
 	embIDs := make([]string, n)
+	model := s.embedderModel()
 	err = s.Update(func(tx KVTxn) error {
 		for i := 0; i < n; i++ {
 			embID := uuid.New().String()
@@ -74,7 +75,7 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 			if i < len(metadata) {
 				emb.Metadata = metadata[i]
 			}
-			if err := writeEmbeddingTxn(tx, emb); err != nil {
+			if err := writeEmbeddingTxn(tx, emb, model); err != nil {
 				return err
 			}
 		}
@@ -105,8 +106,9 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 func (s *BadgerStore) writeEmbedding(emb *types.Embedding) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	model := s.embedderModel()
 	err := s.Update(func(tx KVTxn) error {
-		return writeEmbeddingTxn(tx, emb)
+		return writeEmbeddingTxn(tx, emb, model)
 	})
 	if err != nil {
 		return err
@@ -118,11 +120,15 @@ func (s *BadgerStore) writeEmbedding(emb *types.Embedding) error {
 	return nil
 }
 
-func writeEmbeddingTxn(tx KVTxn, emb *types.Embedding) error {
+func writeEmbeddingTxn(tx KVTxn, emb *types.Embedding, model string) error {
 	if emb.Vector == nil || len(emb.Vector) == 0 {
 		return types.ErrInvalidVector
 	}
-	if err := checkDimTxn(tx, embeddingDimKey(emb.CollectionID), len(emb.Vector), []byte(fmt.Sprintf("%s%s:", embVecPrefix, emb.CollectionID))); err != nil {
+	if err := checkDimTxn(tx,
+		embeddingDimKey(emb.CollectionID),
+		embeddingModelKey(emb.CollectionID),
+		[]byte(fmt.Sprintf("%s%s:", embVecPrefix, emb.CollectionID)),
+		len(emb.Vector), model); err != nil {
 		return err
 	}
 	if emb.ID == "" {

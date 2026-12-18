@@ -26,10 +26,11 @@ type ScoredEmbedding struct {
 
 // ReembedResult reports the outcome of a vector re-embedding migration.
 type ReembedResult struct {
-	Total     int // number of records examined
-	Migrated  int // records whose vectors were regenerated
-	Skipped   int // records without content that could not be re-embedded
-	Dimension int // dimension of the regenerated vectors (0 when none)
+	Total     int    // number of records examined
+	Migrated  int    // records whose vectors were regenerated
+	Skipped   int    // records without content that could not be re-embedded
+	Dimension int    // dimension of the regenerated vectors (0 when none)
+	Model     string // model identifier of the regenerated vectors ("" when none or unknown)
 }
 
 // SearchOptions controls how similarity and full-text searches behave.
@@ -108,6 +109,9 @@ type Config struct {
 	AutoSave         bool
 	ValueLogFileSize int64
 	Embedder         Embedder
+	// EmbedderModel overrides the model identifier used for vector-space
+	// validation, for embedders that do not implement ModelIdentifier.
+	EmbedderModel string
 	// TTLInterval controls how often the background memory cleanup runs.
 	// Zero means no automatic cleanup.
 	TTLInterval time.Duration

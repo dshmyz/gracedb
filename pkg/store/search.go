@@ -43,7 +43,10 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 	}
 
 	if useVector && len(query) > 0 {
-		if err := s.validateDim(embeddingDimKey(collectionID), []byte(fmt.Sprintf("%s%s:", embVecPrefix, collectionID)), len(query)); err != nil {
+		if err := s.validateDim(embeddingDimKey(collectionID),
+			embeddingModelKey(collectionID),
+			[]byte(fmt.Sprintf("%s%s:", embVecPrefix, collectionID)),
+			len(query), s.embedderModel()); err != nil {
 			return nil, err
 		}
 	}

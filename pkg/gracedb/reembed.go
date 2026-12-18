@@ -39,6 +39,9 @@ func (db *DB) ReembedAll() (*types.ReembedResult, error) {
 		if res.Dimension != 0 {
 			total.Dimension = res.Dimension
 		}
+		if res.Model != "" {
+			total.Model = res.Model
+		}
 	}
 
 	collections, err := db.store_.ListCollections()
@@ -67,6 +70,7 @@ func (db *DB) ReembedAll() (*types.ReembedResult, error) {
 
 	if total.Migrated == 0 {
 		total.Dimension = 0
+		total.Model = ""
 	}
 	return total, nil
 }

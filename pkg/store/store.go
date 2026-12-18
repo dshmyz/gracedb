@@ -26,6 +26,11 @@ type BadgerStore struct {
 	idxType       string   // "hnsw" / "ivf" / "flat" / "lsh"
 	idxTypes      []string // multi-index types
 
+	// vectorModel is the model identifier used to validate and record the
+	// vector space of collections and memory buckets. Empty disables model
+	// checks (dimension checks still apply).
+	vectorModel atomic.Pointer[string]
+
 	// strengthCfg tunes the memory strength (forgetting) curve for store-level
 	// scoring. nil means the default curve. Stored in an atomic.Pointer so it can
 	// be hot-updated on a live store (SetMemoryStrengthConfig) without racing
@@ -94,6 +99,21 @@ func (s *BadgerStore) SetMemoryStrengthConfig(cfg *types.StrengthConfig) {
 // getStrengthCfg returns the current strength curve, or nil for the default.
 func (s *BadgerStore) getStrengthCfg() *types.StrengthConfig {
 	return s.strengthCfg.Load()
+}
+
+// SetEmbedderModel sets the model identifier used to validate and record the
+// vector-space model of collections and memory buckets for subsequent writes
+// and vector searches. An empty model disables model checks (dimension checks
+// still apply). Safe to call concurrently with reads.
+func (s *BadgerStore) SetEmbedderModel(model string) {
+	s.vectorModel.Store(&model)
+}
+
+func (s *BadgerStore) embedderModel() string {
+	if p := s.vectorModel.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // Close drains in-flight operations and closes the underlying backend.

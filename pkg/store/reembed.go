@@ -67,12 +67,14 @@ func (s *BadgerStore) ReembedCollection(collectionName string, embedBatch func(c
 	for i, it := range items {
 		updates[it.id] = vectors[i]
 	}
-	if err := s.replaceCollectionVectors(coll.ID, updates, dim); err != nil {
+	model := s.embedderModel()
+	if err := s.replaceCollectionVectors(coll.ID, updates, dim, model); err != nil {
 		return nil, err
 	}
 
 	result.Migrated = len(items)
 	result.Dimension = dim
+	result.Model = model
 	return result, nil
 }
 
@@ -127,12 +129,14 @@ func (s *BadgerStore) ReembedMemoryBucket(bucketID string, embedBatch func(conte
 	for i, it := range items {
 		updates[it.id] = vectors[i]
 	}
-	if err := s.replaceMemoryVectors(bucketID, updates, dim); err != nil {
+	model := s.embedderModel()
+	if err := s.replaceMemoryVectors(bucketID, updates, dim, model); err != nil {
 		return nil, err
 	}
 
 	result.Migrated = len(items)
 	result.Dimension = dim
+	result.Model = model
 	return result, nil
 }
 
@@ -197,7 +201,7 @@ func (s *BadgerStore) readMemoryContents(bucketID string) (map[string]string, er
 	return contents, err
 }
 
-func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[string][]float32, dim int) error {
+func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[string][]float32, dim int, model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -211,6 +215,9 @@ func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[
 		if err := setDimTxn(tx, embeddingDimKey(collectionID), dim); err != nil {
 			return err
 		}
+		if err := setModelTxn(tx, embeddingModelKey(collectionID), model); err != nil {
+			return err
+		}
 		if err := tx.Delete([]byte(idxSnapshotPrefix + collectionID)); err != nil {
 			return err
 		}
@@ -222,7 +229,7 @@ func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[
 	return s.rebuildCollectionIndexLocked(collectionID, dim)
 }
 
-func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][]float32, dim int) error {
+func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][]float32, dim int, model string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -233,7 +240,10 @@ func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][
 				return err
 			}
 		}
-		return setDimTxn(tx, memoryDimKey(bucketID), dim)
+		if err := setDimTxn(tx, memoryDimKey(bucketID), dim); err != nil {
+			return err
+		}
+		return setModelTxn(tx, memoryModelKey(bucketID), model)
 	})
 	if err != nil {
 		return err

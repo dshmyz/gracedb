@@ -144,7 +144,11 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 			return err
 		}
 		if len(req.Vector) > 0 {
-			if err := checkDimTxn(tx, memoryDimKey(bucketID), len(req.Vector), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))); err != nil {
+			if err := checkDimTxn(tx,
+				memoryDimKey(bucketID),
+				memoryModelKey(bucketID),
+				[]byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)),
+				len(req.Vector), s.embedderModel()); err != nil {
 				return err
 			}
 			vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
@@ -249,7 +253,11 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 		vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
 		if req.Vector != nil {
 			if len(req.Vector) > 0 {
-				if err := checkDimTxn(tx, memoryDimKey(bucketID), len(req.Vector), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))); err != nil {
+				if err := checkDimTxn(tx,
+					memoryDimKey(bucketID),
+					memoryModelKey(bucketID),
+					[]byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)),
+					len(req.Vector), s.embedderModel()); err != nil {
 					return err
 				}
 			}
@@ -312,7 +320,10 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 	_ = scope
 
 	if len(req.QueryVector) > 0 {
-		if err := s.validateDim(memoryDimKey(bucketID), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)), len(req.QueryVector)); err != nil {
+		if err := s.validateDim(memoryDimKey(bucketID),
+			memoryModelKey(bucketID),
+			[]byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)),
+			len(req.QueryVector), s.embedderModel()); err != nil {
 			return nil, err
 		}
 	}
