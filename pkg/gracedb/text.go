@@ -9,16 +9,20 @@ import (
 
 // InsertText inserts text with automatic embedding generation.
 func (db *DB) InsertText(collectionName, docID, content string, metadata map[string]string) (string, error) {
-	if db.embedder == nil {
+	e := db.getEmbedder()
+	if e == nil {
 		return "", types.ErrEmbedderNotConfigured
 	}
 	if content == "" {
 		return "", types.ErrEmptyText
 	}
 
-	vec, err := db.embedder.Embed(context.Background(), content)
+	vec, err := e.Embed(context.Background(), content)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+	}
+	if err := db.checkEmbedding(vec); err != nil {
+		return "", err
 	}
 
 	return db.Upsert(collectionName, docID, vec, content, metadata, nil)
@@ -26,7 +30,8 @@ func (db *DB) InsertText(collectionName, docID, content string, metadata map[str
 
 // InsertTextBatch inserts multiple texts with automatic embedding generation.
 func (db *DB) InsertTextBatch(collectionName string, contents []string, docIDs []string, metadata []map[string]string) ([]string, error) {
-	if db.embedder == nil {
+	e := db.getEmbedder()
+	if e == nil {
 		return nil, types.ErrEmbedderNotConfigured
 	}
 
@@ -46,9 +51,12 @@ func (db *DB) InsertTextBatch(collectionName string, contents []string, docIDs [
 		texts[i] = contents[idx]
 	}
 
-	vectors, err := db.embedder.EmbedBatch(context.Background(), texts)
+	vectors, err := e.EmbedBatch(context.Background(), texts)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+	}
+	if err := db.checkEmbeddingBatch(vectors, len(texts)); err != nil {
+		return nil, err
 	}
 
 	// Only pass valid entries to the store.
@@ -91,14 +99,18 @@ func (db *DB) SearchText(collectionName string, query string, topK int) ([]types
 	if query == "" {
 		return nil, types.ErrEmptyText
 	}
-	if db.embedder == nil {
+	e := db.getEmbedder()
+	if e == nil {
 		// Fallback to FTS if no embedder.
 		return db.SearchFTSWithContent(collectionName, query, topK)
 	}
 
-	vec, err := db.embedder.Embed(context.Background(), query)
+	vec, err := e.Embed(context.Background(), query)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+	}
+	if err := db.checkEmbedding(vec); err != nil {
+		return nil, err
 	}
 
 	return db.Search(collectionName, vec, types.SearchOptions{

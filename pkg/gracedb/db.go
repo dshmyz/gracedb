@@ -2,7 +2,9 @@ package gracedb
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/dshmyz/gracedb/pkg/graph"
@@ -14,10 +16,14 @@ import (
 
 // DB is the main database facade.
 type DB struct {
-	store_   *store.BadgerStore
-	embedder types.Embedder
-	graph_   *graph.GraphStore
-	rdf_     *rdf.Store
+	store_     *store.BadgerStore
+	embedderMu sync.RWMutex
+	embedder   types.Embedder
+	// vectorDim is Config.VectorDim when fixed via WithVectorDim; 0 means the
+	// expected dimension is derived from the current embedder's Dimension().
+	vectorDim int
+	graph_    *graph.GraphStore
+	rdf_      *rdf.Store
 	// mcpCaps, when non-nil, trims which capability clusters db.MCPServer()
 	// advertises. Nil means all capabilities are enabled.
 	mcpCaps *types.MCPServerCapabilities
@@ -51,6 +57,15 @@ func WithSimilarity(fn string) Option {
 func WithEmbedder(e types.Embedder) Option {
 	return func(c *types.Config) {
 		c.Embedder = e
+	}
+}
+
+// WithVectorDim fixes the expected embedding dimension. When set, Open verifies
+// it against the embedder's reported dimension and every vector produced by the
+// embedder is checked against it.
+func WithVectorDim(dim int) Option {
+	return func(c *types.Config) {
+		c.VectorDim = dim
 	}
 }
 
@@ -118,17 +133,26 @@ func Open(path string, opts ...Option) (*DB, error) {
 		o(cfg)
 	}
 
+	if cfg.VectorDim < 0 {
+		return nil, fmt.Errorf("%w: invalid vector dim %d", types.ErrDimensionMismatch, cfg.VectorDim)
+	}
+	if cfg.VectorDim > 0 && cfg.Embedder != nil && cfg.Embedder.Dimension() > 0 && cfg.Embedder.Dimension() != cfg.VectorDim {
+		return nil, fmt.Errorf("%w: config vector dim %d does not match embedder dimension %d",
+			types.ErrDimensionMismatch, cfg.VectorDim, cfg.Embedder.Dimension())
+	}
+
 	s, err := store.New(cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	db := &DB{
-		store_:   s,
-		embedder: cfg.Embedder,
-		graph_:   graph.NewGraphStore(s.KV()),
-		rdf_:     rdf.NewStore(s.KV()),
-		mcpCaps:  cfg.MCPCaps,
+		store_:    s,
+		embedder:  cfg.Embedder,
+		vectorDim: cfg.VectorDim,
+		graph_:    graph.NewGraphStore(s.KV()),
+		rdf_:      rdf.NewStore(s.KV()),
+		mcpCaps:   cfg.MCPCaps,
 	}
 
 	// Start background memory cleanup.
@@ -154,7 +178,80 @@ func (db *DB) RDF() *rdf.Store {
 
 // HasEmbedder reports whether an embedder is configured.
 func (db *DB) HasEmbedder() bool {
-	return db.embedder != nil
+	return db.getEmbedder() != nil
+}
+
+// SetEmbedder hot-swaps the embedder used by text and memory operations on a
+// live database. When the new embedder's dimension differs from vectors already
+// stored in collections or memory buckets, subsequent writes and vector
+// searches return types.ErrDimensionMismatch until the existing data is
+// migrated with ReembedAll / ReembedCollection / ReembedMemoryBucket. Passing
+// nil disables the embedder. If the database was opened with WithVectorDim,
+// switching to an embedder with a different dimension is rejected.
+func (db *DB) SetEmbedder(e types.Embedder) error {
+	if e != nil && db.vectorDim > 0 && e.Dimension() > 0 && e.Dimension() != db.vectorDim {
+		return fmt.Errorf("%w: config vector dim %d does not match embedder dimension %d",
+			types.ErrDimensionMismatch, db.vectorDim, e.Dimension())
+	}
+	db.embedderMu.Lock()
+	db.embedder = e
+	db.embedderMu.Unlock()
+	return nil
+}
+
+func (db *DB) getEmbedder() types.Embedder {
+	db.embedderMu.RLock()
+	defer db.embedderMu.RUnlock()
+	return db.embedder
+}
+
+// expectedEmbeddingDim returns the dimension every embedder output must have,
+// or 0 when it is unknown.
+func (db *DB) expectedEmbeddingDim() int {
+	if db.vectorDim > 0 {
+		return db.vectorDim
+	}
+	if e := db.getEmbedder(); e != nil {
+		return e.Dimension()
+	}
+	return 0
+}
+
+func (db *DB) checkEmbedding(vec []float32) error {
+	if dim := db.expectedEmbeddingDim(); dim > 0 && len(vec) != dim {
+		return fmt.Errorf("%w: embedder returned dimension %d, expected %d",
+			types.ErrDimensionMismatch, len(vec), dim)
+	}
+	return nil
+}
+
+func (db *DB) checkEmbeddingBatch(vectors [][]float32, texts int) error {
+	if len(vectors) != texts {
+		return fmt.Errorf("embedder returned %d vectors for %d texts", len(vectors), texts)
+	}
+	for _, vec := range vectors {
+		if err := db.checkEmbedding(vec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// embedBatchChecked runs EmbedBatch on the current embedder and validates the
+// count and dimension of the returned vectors.
+func (db *DB) embedBatchChecked(ctx context.Context, texts []string) ([][]float32, error) {
+	e := db.getEmbedder()
+	if e == nil {
+		return nil, types.ErrEmbedderNotConfigured
+	}
+	vectors, err := e.EmbedBatch(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.checkEmbeddingBatch(vectors, len(texts)); err != nil {
+		return nil, err
+	}
+	return vectors, nil
 }
 
 // NewMCPServer creates an MCP server exposing all gracedb tools.

@@ -7,10 +7,10 @@ import "github.com/dshmyz/gracedb/pkg/types"
 // collection's recorded dimension and rebuilds its vector index. Embeddings
 // without content are skipped and reported in the result.
 func (db *DB) ReembedCollection(collectionName string) (*types.ReembedResult, error) {
-	if db.embedder == nil {
+	if db.getEmbedder() == nil {
 		return nil, types.ErrEmbedderNotConfigured
 	}
-	return db.store_.ReembedCollection(collectionName, db.embedder.EmbedBatch)
+	return db.store_.ReembedCollection(collectionName, db.embedBatchChecked)
 }
 
 // ReembedMemoryBucket regenerates vectors for every memory with stored content
@@ -18,16 +18,16 @@ func (db *DB) ReembedCollection(collectionName string) (*types.ReembedResult, er
 // embedder, updates the bucket's recorded dimension and rebuilds its in-memory
 // vector index.
 func (db *DB) ReembedMemoryBucket(bucketID string) (*types.ReembedResult, error) {
-	if db.embedder == nil {
+	if db.getEmbedder() == nil {
 		return nil, types.ErrEmbedderNotConfigured
 	}
-	return db.store_.ReembedMemoryBucket(bucketID, db.embedder.EmbedBatch)
+	return db.store_.ReembedMemoryBucket(bucketID, db.embedBatchChecked)
 }
 
 // ReembedAll re-embeds all collections and all memory buckets that have stored
 // content using the configured embedder. It returns the summed counts.
 func (db *DB) ReembedAll() (*types.ReembedResult, error) {
-	if db.embedder == nil {
+	if db.getEmbedder() == nil {
 		return nil, types.ErrEmbedderNotConfigured
 	}
 
@@ -46,7 +46,7 @@ func (db *DB) ReembedAll() (*types.ReembedResult, error) {
 		return nil, err
 	}
 	for _, coll := range collections {
-		res, err := db.store_.ReembedCollection(coll.Name, db.embedder.EmbedBatch)
+		res, err := db.store_.ReembedCollection(coll.Name, db.embedBatchChecked)
 		if err != nil {
 			return nil, err
 		}
@@ -58,7 +58,7 @@ func (db *DB) ReembedAll() (*types.ReembedResult, error) {
 		return nil, err
 	}
 	for _, bucket := range buckets {
-		res, err := db.store_.ReembedMemoryBucket(bucket, db.embedder.EmbedBatch)
+		res, err := db.store_.ReembedMemoryBucket(bucket, db.embedBatchChecked)
 		if err != nil {
 			return nil, err
 		}

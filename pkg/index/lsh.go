@@ -34,7 +34,9 @@ func NewLSHIndex(numHashes, tables int) *LSHIndex {
 	}
 }
 
-// Build generates random hyperplanes.
+// Build generates random hyperplanes and re-hashes any already-inserted
+// vectors so existing bucket membership stays consistent with the new
+// hyperplanes.
 func (lsh *LSHIndex) Build(dim int) {
 	lsh.hyperplanes = make([][][]float32, lsh.tables)
 	for t := 0; t < lsh.tables; t++ {
@@ -47,13 +49,20 @@ func (lsh *LSHIndex) Build(dim int) {
 			lsh.hyperplanes[t][h] = vec
 		}
 	}
+	lsh.buckets = make(map[string]map[uint32][]string)
+	for id, vec := range lsh.vectors {
+		lsh.addToBuckets(vec, id)
+	}
 }
 
 // Insert adds a vector to the index.
 func (lsh *LSHIndex) Insert(vector []float32, id string) {
 	lsh.ensureBuilt(len(vector))
 	lsh.vectors[id] = vector
+	lsh.addToBuckets(vector, id)
+}
 
+func (lsh *LSHIndex) addToBuckets(vector []float32, id string) {
 	for t := 0; t < lsh.tables; t++ {
 		bucketKey := lsh.hash(vector, t)
 		tableKey := fmt.Sprintf("t%d", t)
@@ -160,17 +169,49 @@ func (lsh *LSHIndex) Len() int {
 	return len(lsh.vectors)
 }
 
+// SerializableLSH is the gob-serializable form of LSHIndex. All fields must be
+// exported for gob to encode them.
+type SerializableLSH struct {
+	NumHashes   int
+	Tables      int
+	Hyperplanes [][][]float32
+	Buckets     map[string]map[uint32][]string
+	Vectors     map[string][]float32
+}
+
 // Save serializes the LSH index.
 func (lsh *LSHIndex) Save(w io.Writer) error {
+	s := SerializableLSH{
+		NumHashes:   lsh.numHashes,
+		Tables:      lsh.tables,
+		Hyperplanes: lsh.hyperplanes,
+		Buckets:     lsh.buckets,
+		Vectors:     lsh.vectors,
+	}
 	enc := gob.NewEncoder(w)
-	return enc.Encode(lsh)
+	return enc.Encode(s)
 }
 
 // Load deserializes the LSH index.
 func (lsh *LSHIndex) Load(r io.Reader) error {
+	var s SerializableLSH
 	dec := gob.NewDecoder(r)
-	if err := dec.Decode(lsh); err != nil {
+	if err := dec.Decode(&s); err != nil {
 		return fmt.Errorf("lsh load: %w", err)
+	}
+	lsh.numHashes = s.NumHashes
+	lsh.tables = s.Tables
+	lsh.hyperplanes = s.Hyperplanes
+	lsh.buckets = s.Buckets
+	lsh.vectors = s.Vectors
+	if lsh.buckets == nil {
+		lsh.buckets = make(map[string]map[uint32][]string)
+	}
+	if lsh.vectors == nil {
+		lsh.vectors = make(map[string][]float32)
+	}
+	if lsh.rng == nil {
+		lsh.rng = rand.New(rand.NewSource(42))
 	}
 	return nil
 }

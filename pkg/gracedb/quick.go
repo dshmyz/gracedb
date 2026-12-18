@@ -49,13 +49,17 @@ func (q *Quick) AddText(ctx context.Context, text string, metadata map[string]st
 
 // AddTextToCollection adds text to a specific collection with automatic embedding.
 func (q *Quick) AddTextToCollection(ctx context.Context, collection string, text string, metadata map[string]string) (string, error) {
-	if q.db.embedder == nil {
+	e := q.db.getEmbedder()
+	if e == nil {
 		return "", types.ErrEmbedderNotConfigured
 	}
 
-	vec, err := q.db.embedder.Embed(ctx, text)
+	vec, err := e.Embed(ctx, text)
 	if err != nil {
 		return "", fmt.Errorf("embed failed: %v", err)
+	}
+	if err := q.db.checkEmbedding(vec); err != nil {
+		return "", err
 	}
 
 	id := uuid.New().String()

@@ -161,9 +161,35 @@ func (s *BadgerStore) Backup(w io.Writer) error {
 }
 
 // Restore loads a snapshot previously written by Backup, merging into the
-// existing data. Independent of the underlying storage engine.
+// existing data. Independent of the underlying storage engine. In-memory
+// indexes are dropped and persisted index snapshots are removed so subsequent
+// searches rebuild from the restored vectors.
 func (s *BadgerStore) Restore(r io.Reader) error {
-	return s.kv.Restore(r)
+	if err := s.kv.Restore(r); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.indexes = make(map[string]index.Index)
+	s.memoryIndexes = make(map[string]index.Index)
+	s.mu.Unlock()
+
+	return s.Update(func(tx KVTxn) error {
+		it := tx.NewIterator([]byte(idxSnapshotPrefix))
+		defer it.Close()
+		var keys [][]byte
+		for ; it.Valid(); it.Next() {
+			k := make([]byte, len(it.Key()))
+			copy(k, it.Key())
+			keys = append(keys, k)
+		}
+		for _, k := range keys {
+			if err := tx.Delete(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // View runs fn inside a read-only transaction.

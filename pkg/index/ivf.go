@@ -201,17 +201,49 @@ func (ivf *IVFIndex) Len() int {
 	return len(ivf.vectors)
 }
 
+// SerializableIVF is the gob-serializable form of IVFIndex. All fields must be
+// exported for gob to encode them.
+type SerializableIVF struct {
+	NClusters int
+	NProbe    int
+	Centroids [][]float32
+	Clusters  map[int][]string
+	Vectors   map[string][]float32
+}
+
 // Save serializes the IVF index.
 func (ivf *IVFIndex) Save(w io.Writer) error {
+	s := SerializableIVF{
+		NClusters: ivf.nclusters,
+		NProbe:    ivf.nprobe,
+		Centroids: ivf.centroids,
+		Clusters:  ivf.clusters,
+		Vectors:   ivf.vectors,
+	}
 	enc := gob.NewEncoder(w)
-	return enc.Encode(ivf)
+	return enc.Encode(s)
 }
 
 // Load deserializes the IVF index.
 func (ivf *IVFIndex) Load(r io.Reader) error {
+	var s SerializableIVF
 	dec := gob.NewDecoder(r)
-	if err := dec.Decode(ivf); err != nil {
+	if err := dec.Decode(&s); err != nil {
 		return fmt.Errorf("ivf load: %w", err)
+	}
+	ivf.nclusters = s.NClusters
+	ivf.nprobe = s.NProbe
+	ivf.centroids = s.Centroids
+	ivf.clusters = s.Clusters
+	ivf.vectors = s.Vectors
+	if ivf.clusters == nil {
+		ivf.clusters = make(map[int][]string)
+	}
+	if ivf.vectors == nil {
+		ivf.vectors = make(map[string][]float32)
+	}
+	if ivf.rng == nil {
+		ivf.rng = rand.New(rand.NewSource(42))
 	}
 	return nil
 }

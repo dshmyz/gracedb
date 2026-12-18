@@ -80,20 +80,30 @@ func (r *Router) Add(route *Route) error {
 	return nil
 }
 
+// SetEmbedder swaps the embedder used for routing and clears cached utterance
+// vectors so they are regenerated with the new model.
+func (r *Router) SetEmbedder(e Embedder) error {
+	r.mu.Lock()
+	r.embedder = e
+	r.cache = make(map[string][][]float32)
+	r.mu.Unlock()
+	return nil
+}
+
 // Route performs semantic routing.
 func (r *Router) Route(ctx context.Context, text string) (*RouteResult, error) {
-	if r.embedder == nil {
+	r.mu.RLock()
+	embedder := r.embedder
+	routes := r.routes
+	r.mu.RUnlock()
+	if embedder == nil {
 		return nil, nil
 	}
 
-	queryVec, err := r.embedder.Embed(ctx, text)
+	queryVec, err := embedder.Embed(ctx, text)
 	if err != nil {
 		return nil, err
 	}
-
-	r.mu.RLock()
-	routes := r.routes
-	r.mu.RUnlock()
 
 	type scored struct {
 		name  string
@@ -103,7 +113,7 @@ func (r *Router) Route(ctx context.Context, text string) (*RouteResult, error) {
 	var all []scored
 
 	for _, route := range routes {
-		vectors := r.getVectors(ctx, route)
+		vectors := r.getVectors(ctx, route, len(queryVec), embedder)
 		best := 0.0
 		for _, v := range vectors {
 			s := cosineSim(queryVec, v)
@@ -130,17 +140,24 @@ func (r *Router) Route(ctx context.Context, text string) (*RouteResult, error) {
 	}, nil
 }
 
-func (r *Router) getVectors(ctx context.Context, route *Route) [][]float32 {
+func (r *Router) getVectors(ctx context.Context, route *Route, queryDim int, embedder Embedder) [][]float32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if vectors, ok := r.cache[route.Name]; ok {
+	if embedder == nil {
+		embedder = r.embedder
+	}
+	if embedder == nil {
+		return nil
+	}
+
+	if vectors, ok := r.cache[route.Name]; ok && vectorsMatchDimension(vectors, queryDim) {
 		return vectors
 	}
 
 	vectors := make([][]float32, len(route.Utterances))
 	for i, u := range route.Utterances {
-		v, err := r.embedder.Embed(ctx, u)
+		v, err := embedder.Embed(ctx, u)
 		if err != nil {
 			v = nil
 		}
@@ -149,6 +166,24 @@ func (r *Router) getVectors(ctx context.Context, route *Route) [][]float32 {
 
 	r.cache[route.Name] = vectors
 	return vectors
+}
+
+// vectorsMatchDimension reports whether cached vectors are compatible with a
+// query of dimension dim. Cached vectors from an embedder whose dimension
+// changed must be recomputed instead of silently scoring 0.
+func vectorsMatchDimension(vectors [][]float32, dim int) bool {
+	if dim <= 0 {
+		return true
+	}
+	for _, v := range vectors {
+		if len(v) == 0 {
+			continue
+		}
+		if len(v) != dim {
+			return false
+		}
+	}
+	return true
 }
 
 func cosineSim(a, b []float32) float64 {

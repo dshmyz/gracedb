@@ -10,10 +10,13 @@ import (
 
 // SaveMemory stores a memory record with scope/namespace bucketing.
 func (db *DB) SaveMemory(req types.MemorySaveRequest) (*types.MemoryRecord, error) {
-	if db.embedder != nil {
-		vec, err := db.embedder.Embed(context.Background(), req.Content)
+	if e := db.getEmbedder(); e != nil {
+		vec, err := e.Embed(context.Background(), req.Content)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+		}
+		if err := db.checkEmbedding(vec); err != nil {
+			return nil, err
 		}
 		req.Vector = vec
 	}
@@ -27,10 +30,13 @@ func (db *DB) GetMemory(memoryID string) (*types.MemoryRecord, error) {
 
 // UpdateMemory updates a memory record.
 func (db *DB) UpdateMemory(req types.MemoryUpdateRequest) (*types.MemoryRecord, error) {
-	if db.embedder != nil && req.Content != nil {
-		vec, err := db.embedder.Embed(context.Background(), *req.Content)
+	if e := db.getEmbedder(); e != nil && req.Content != nil {
+		vec, err := e.Embed(context.Background(), *req.Content)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+		}
+		if err := db.checkEmbedding(vec); err != nil {
+			return nil, err
 		}
 		req.Vector = vec
 	}
@@ -44,10 +50,13 @@ func (db *DB) DeleteMemory(memoryID string) error {
 
 // SearchMemory searches memories in a resolved bucket.
 func (db *DB) SearchMemory(req types.MemorySearchRequest) (*types.MemorySearchResponse, error) {
-	if db.embedder != nil && req.Query != "" {
-		vec, err := db.embedder.Embed(context.Background(), req.Query)
+	if e := db.getEmbedder(); e != nil && req.Query != "" {
+		vec, err := e.Embed(context.Background(), req.Query)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", types.ErrEmbedderNotConfigured, err)
+		}
+		if err := db.checkEmbedding(vec); err != nil {
+			return nil, err
 		}
 		req.QueryVector = vec
 	}

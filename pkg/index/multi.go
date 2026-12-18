@@ -2,9 +2,13 @@ package index
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"sort"
 )
+
+const multiSnapshotMagic = "MIDX1"
 
 // MultiIndex combines multiple vector indexes for hybrid search.
 type MultiIndex struct {
@@ -84,20 +88,40 @@ func (m *MultiIndex) Len() int {
 
 // Save serializes all indexes.
 func (m *MultiIndex) Save(w io.Writer) error {
-	return nil
+	data, err := m.Marshal()
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
 }
 
 // Load deserializes all indexes.
 func (m *MultiIndex) Load(r io.Reader) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if err := m.Unmarshal(data); err != nil {
+		return fmt.Errorf("multi load: %w", err)
+	}
 	return nil
 }
 
-// Marshal returns a binary snapshot.
+// Marshal returns a binary snapshot. Each sub-index snapshot is length-prefixed
+// so Unmarshal can restore them in configuration order.
 func (m *MultiIndex) Marshal() ([]byte, error) {
 	var buf bytes.Buffer
+	buf.WriteString(multiSnapshotMagic)
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(len(m.indexes))); err != nil {
+		return nil, err
+	}
 	for _, idx := range m.indexes {
 		data, err := idx.Marshal()
 		if err != nil {
+			return nil, err
+		}
+		if err := binary.Write(&buf, binary.LittleEndian, uint32(len(data))); err != nil {
 			return nil, err
 		}
 		buf.Write(data)
@@ -107,6 +131,34 @@ func (m *MultiIndex) Marshal() ([]byte, error) {
 
 // Unmarshal restores index state.
 func (m *MultiIndex) Unmarshal(data []byte) error {
+	if len(data) < len(multiSnapshotMagic) || string(data[:len(multiSnapshotMagic)]) != multiSnapshotMagic {
+		return fmt.Errorf("multi unmarshal: invalid snapshot header")
+	}
+	reader := bytes.NewReader(data[len(multiSnapshotMagic):])
+
+	var count uint32
+	if err := binary.Read(reader, binary.LittleEndian, &count); err != nil {
+		return fmt.Errorf("multi unmarshal: %w", err)
+	}
+	if int(count) != len(m.indexes) {
+		return fmt.Errorf("multi unmarshal: snapshot has %d indexes, index has %d", count, len(m.indexes))
+	}
+	for i, idx := range m.indexes {
+		var size uint32
+		if err := binary.Read(reader, binary.LittleEndian, &size); err != nil {
+			return fmt.Errorf("multi unmarshal: %w", err)
+		}
+		if uint64(size) > uint64(reader.Len()) {
+			return fmt.Errorf("multi unmarshal: truncated snapshot for index %d", i)
+		}
+		chunk := make([]byte, size)
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			return fmt.Errorf("multi unmarshal: %w", err)
+		}
+		if err := idx.Unmarshal(chunk); err != nil {
+			return fmt.Errorf("multi unmarshal: index %d: %w", i, err)
+		}
+	}
 	return nil
 }
 
