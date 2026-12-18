@@ -320,7 +320,7 @@ func (s *BadgerStore) DeleteMemoryDirect(memoryID string) error {
 		if err := deleteMemoryFTSEntries(tx, bucketID, memoryID); err != nil {
 			return err
 		}
-		return nil
+		return clearMemoryDimIfEmptyTxn(tx, bucketID)
 	})
 	if err != nil {
 		return err

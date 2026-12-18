@@ -144,6 +144,9 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 			return err
 		}
 		if len(req.Vector) > 0 {
+			if err := checkDimTxn(tx, memoryDimKey(bucketID), len(req.Vector), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))); err != nil {
+				return err
+			}
 			vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
 			if err := tx.Set(vecKey, vectorToBytes(req.Vector)); err != nil {
 				return err
@@ -245,6 +248,11 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 		}
 		vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
 		if req.Vector != nil {
+			if len(req.Vector) > 0 {
+				if err := checkDimTxn(tx, memoryDimKey(bucketID), len(req.Vector), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))); err != nil {
+					return err
+				}
+			}
 			return tx.Set(vecKey, vectorToBytes(req.Vector))
 		}
 		return nil
@@ -286,7 +294,7 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 		if idx, ok := s.memoryIndexes[bucketID]; ok {
 			idx.RemoveVector(memoryID)
 		}
-		return nil
+		return clearMemoryDimIfEmptyTxn(tx, bucketID)
 	})
 }
 
@@ -302,6 +310,12 @@ func (s *BadgerStore) SearchMemory(req types.MemorySearchRequest) (*types.Memory
 		return nil, err
 	}
 	_ = scope
+
+	if len(req.QueryVector) > 0 {
+		if err := s.validateDim(memoryDimKey(bucketID), []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)), len(req.QueryVector)); err != nil {
+			return nil, err
+		}
+	}
 
 	if req.TopK <= 0 {
 		req.TopK = 5

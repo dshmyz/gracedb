@@ -122,6 +122,9 @@ func writeEmbeddingTxn(tx KVTxn, emb *types.Embedding) error {
 	if emb.Vector == nil || len(emb.Vector) == 0 {
 		return types.ErrInvalidVector
 	}
+	if err := checkDimTxn(tx, embeddingDimKey(emb.CollectionID), len(emb.Vector), []byte(fmt.Sprintf("%s%s:", embVecPrefix, emb.CollectionID))); err != nil {
+		return err
+	}
 	if emb.ID == "" {
 		emb.ID = uuid.New().String()
 	}
@@ -246,7 +249,7 @@ func (s *BadgerStore) DeleteEmbedding(collectionID, embID string) error {
 		for _, k := range keys {
 			tx.Delete(k)
 		}
-		return nil
+		return clearCollectionDimIfEmptyTxn(tx, collectionID)
 	})
 }
 
@@ -294,8 +297,7 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 				idx.RemoveVector(id)
 			}
 		}
-
-		return nil
+		return clearCollectionDimIfEmptyTxn(tx, collectionID)
 	})
 }
 

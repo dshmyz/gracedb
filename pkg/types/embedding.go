@@ -24,6 +24,14 @@ type ScoredEmbedding struct {
 	Score float32 `json:"score"`
 }
 
+// ReembedResult reports the outcome of a vector re-embedding migration.
+type ReembedResult struct {
+	Total     int // number of records examined
+	Migrated  int // records whose vectors were regenerated
+	Skipped   int // records without content that could not be re-embedded
+	Dimension int // dimension of the regenerated vectors (0 when none)
+}
+
 // SearchOptions controls how similarity and full-text searches behave.
 type SearchOptions struct {
 	TopK            int

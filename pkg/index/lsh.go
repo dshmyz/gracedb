@@ -51,6 +51,7 @@ func (lsh *LSHIndex) Build(dim int) {
 
 // Insert adds a vector to the index.
 func (lsh *LSHIndex) Insert(vector []float32, id string) {
+	lsh.ensureBuilt(len(vector))
 	lsh.vectors[id] = vector
 
 	for t := 0; t < lsh.tables; t++ {
@@ -75,6 +76,7 @@ func (lsh *LSHIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	if len(lsh.vectors) == 0 {
 		return nil, nil
 	}
+	lsh.ensureBuilt(len(query))
 
 	// Collect candidate IDs from matching buckets.
 	candidates := make(map[string]bool)
@@ -121,12 +123,27 @@ func (lsh *LSHIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	return results, nil
 }
 
+// ensureBuilt lazily generates hyperplanes from the first inserted vector's
+// dimension so callers that never call Build explicitly still work.
+func (lsh *LSHIndex) ensureBuilt(dim int) {
+	if dim <= 0 || len(lsh.hyperplanes) > 0 {
+		return
+	}
+	lsh.Build(dim)
+}
+
 func (lsh *LSHIndex) hash(vector []float32, table int) uint32 {
 	var hash uint32 = 0
-	for h := 0; h < lsh.numHashes; h++ {
-		hp := lsh.hyperplanes[table][h]
+	if table < 0 || table >= len(lsh.hyperplanes) {
+		return hash
+	}
+	row := lsh.hyperplanes[table]
+	for h := 0; h < lsh.numHashes && h < len(row); h++ {
+		hp := row[h]
 		dot := float32(0)
-		for i := range vector {
+		// Guard against vectors whose dimension differs from the one the
+		// hyperplanes were built for.
+		for i := 0; i < len(vector) && i < len(hp); i++ {
 			dot += vector[i] * hp[i]
 		}
 		bit := uint32(0)

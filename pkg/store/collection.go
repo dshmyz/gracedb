@@ -140,6 +140,7 @@ func (s *BadgerStore) DeleteCollection(name string) error {
 		}
 
 		tx.Delete([]byte(colPrefix + name))
+		tx.Delete(embeddingDimKey(coll.ID))
 		return tx.Delete([]byte(colIdxPrefix + coll.ID))
 	})
 }

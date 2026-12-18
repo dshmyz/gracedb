@@ -42,6 +42,12 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 		ctx = context.Background()
 	}
 
+	if useVector && len(query) > 0 {
+		if err := s.validateDim(embeddingDimKey(collectionID), []byte(fmt.Sprintf("%s%s:", embVecPrefix, collectionID)), len(query)); err != nil {
+			return nil, err
+		}
+	}
+
 	var vectorResults []types.ScoredEmbedding
 	var ftsResults []types.ScoredEmbedding
 
@@ -488,6 +494,14 @@ func (s *BadgerStore) RebuildVectorIndex(collectionName string) error {
 	delete(s.indexes, coll.ID)
 	s.mu.Unlock()
 
+	// Drop any persisted snapshot so a stale snapshot cannot resurrect old
+	// vectors on the next cold load.
+	if err := s.Update(func(tx KVTxn) error {
+		return tx.Delete([]byte(idxSnapshotPrefix + coll.ID))
+	}); err != nil {
+		return err
+	}
+
 	// Create fresh index.
 	idx := s.newIndex()
 	if idx == nil {
@@ -586,6 +600,6 @@ func (s *BadgerStore) DeleteBatch(collectionID string, ids []string) error {
 				return err
 			}
 		}
-		return nil
+		return clearCollectionDimIfEmptyTxn(tx, collectionID)
 	})
 }

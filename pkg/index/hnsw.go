@@ -228,16 +228,7 @@ func (h *HNSW) similarity(aID, bID string) float32 {
 	if !okA || !okB {
 		return 0
 	}
-	var dot, normA, normB float32
-	for i := range a {
-		dot += a[i] * b[i]
-		normA += a[i] * a[i]
-		normB += b[i] * b[i]
-	}
-	if normA == 0 || normB == 0 {
-		return 0
-	}
-	return dot / (float32(math.Sqrt(float64(normA))) * float32(math.Sqrt(float64(normB))))
+	return h.similarityVec(a, b)
 }
 
 func (h *HNSW) selectNeighbors(candidates map[string]float32, m int) map[string]float32 {
