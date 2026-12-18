@@ -72,6 +72,22 @@ func WithVectorDim(dim int) Option {
 	}
 }
 
+// WithHNSWConfig configures the HNSW index: m is the max number of neighbors
+// per node, efConstruction the candidate list size during insertion, and
+// efSearch the candidate list size during search. Higher efSearch improves
+// recall at the cost of more distance evaluations. Fields <= 0 use the defaults
+// (M=16, EfConstruction=64, EfSearch=50); negative values fail Open with
+// types.ErrInvalidConfig.
+func WithHNSWConfig(m, efConstruction, efSearch int) Option {
+	return func(c *types.Config) {
+		c.HNSWConfig = &types.HNSWConfig{
+			M:              m,
+			EfConstruction: efConstruction,
+			EfSearch:       efSearch,
+		}
+	}
+}
+
 // WithIVFConfig configures the IVF index: nClusters is the number of clusters
 // and nProbe the number of nearest clusters searched per query (1 <= nProbe
 // <= nClusters). Higher nProbe improves recall at the cost of scanning more

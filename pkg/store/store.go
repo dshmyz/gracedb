@@ -60,6 +60,9 @@ func NewWithKV(cfg *types.Config, kv KVBackend) (*BadgerStore, error) {
 	if err := validateIVFConfig(cfg.IVFConfig); err != nil {
 		return nil, err
 	}
+	if err := validateHNSWConfig(cfg.HNSWConfig); err != nil {
+		return nil, err
+	}
 	if kv == nil {
 		opts := badger.DefaultOptions(cfg.Path).
 			WithInMemory(cfg.Path == "").

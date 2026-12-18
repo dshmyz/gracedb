@@ -110,6 +110,7 @@ db, _ := gracedb.Open("/tmp/data",
     gracedb.WithVectorDim(1536),                        // 可选：固定并校验期望维度
     gracedb.WithEmbedderModel("text-emb-3"),            // 可选：模型身份（或实现 types.ModelIdentifier）
     gracedb.WithIVFConfig(10, 3),                       // 可选：IVF 簇数、每查询探测簇数（1 <= probes <= clusters）
+    gracedb.WithHNSWConfig(16, 64, 50),                 // 可选：HNSW M、EfConstruction、EfSearch
 )
 ```
 

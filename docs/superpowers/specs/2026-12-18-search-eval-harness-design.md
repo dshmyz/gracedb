@@ -106,7 +106,8 @@
 4. **FTS/RRF/Multi 排序同分不确定**：FTS BM25 结果、`rrfFusion`、`fuseResults` 仅按分数排序，同分时输出顺序随 map 遍历变化。已统一以 ID 升序打破平局；`TestSearchEval_HybridStable` 冷加载前后结果一致。
 5. **IVF 未自动训练导致公共 API 不可用**：`LoadIndex` / `RebuildVectorIndex` / 重嵌重建与记忆索引写入均未调用 `Train()`，导致质心为空、检索返回空结果。已新增 `IVFIndex.EnsureTrained`、`MultiIndex.EnsureTrained` 并在所有索引构建/恢复路径自动训练（已训练快照不重算）；向量数少于簇数时 IVF 搜索自动回退精确扫描。新增 `pkg/store/ivf_autotrain_test.go` 与 `pkg/index/ivf_autotrain_test.go`。
 6. **IVF 参数可配置 + 质心迭代**：新增 `types.IVFConfig{NClusters, NProbe, Iterations}`、`WithIVFConfig(nClusters, nProbe, iterations...)` 与 `types.ErrInvalidConfig` 校验（`1 <= nProbe <= nClusters`、`Iterations >= 0`）；默认 10 簇/探测 3 簇/10 次迭代。`Train` 在 k-means++ 初始化（平方距离加权）后执行 Lloyd k-means 迭代（簇均值更新、重新分配、空簇保留原质心、排序 ID 确定性）；评测 recall@10 均值由 0.6433 提升到 0.6933，下限提升到 0.68。`LoadIndex` 发现快照 IVF 参数（含迭代数）与当前配置不一致时丢弃旧快照并重建。
-7. **评测种子确定性**：`seedEvalCollection` 直接以数据集 `LogicalID`（`eval-NNNN`）作为 embedding ID 经 `writeEmbeddingTxn` 写入，避免 `UpsertBatch` 生成随机 UUID 影响 IVF 等依赖 ID 顺序的确定性。
+7. **HNSW 参数可配置**：新增 `WithHNSWConfig(m, efConstruction, efSearch)` 与校验（零值用默认 16/64/50，负数 `ErrInvalidConfig`）；`LoadIndex` 校验快照 HNSW 参数（含嵌套 MultiIndex），不符则丢弃重建。
+8. **评测种子确定性**：`seedEvalCollection` 直接以数据集 `LogicalID`（`eval-NNNN`）作为 embedding ID 经 `writeEmbeddingTxn` 写入，避免 `UpsertBatch` 生成随机 UUID 影响 IVF 等依赖 ID 顺序的确定性。
 
 过滤/阈值测试的最终口径：
 - 精确索引（flat、hnsw）：结果与“暴力打分 → 过滤 → 截断”完全一致（ID 顺序 + 分数误差 ≤ 1e-5）。

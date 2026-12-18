@@ -777,6 +777,10 @@ Fixes the expected embedding dimension. `Open` verifies it against the embedder'
 
 Sets an explicit model identifier for vector-space validation. Takes precedence over an embedder implementing `types.ModelIdentifier`.
 
+### `gracedb.WithHNSWConfig(m, efConstruction, efSearch int) Option`
+
+Configures the HNSW index: max neighbors per node, candidate list size during insertion, and candidate list size during search. Higher `efSearch` improves recall at the cost of more distance evaluations; search always uses `ef = max(efSearch, topK)`. Fields `<= 0` use defaults (16 / 64 / 50); negative values fail `Open` with `types.ErrInvalidConfig`. Snapshots built with different parameters are discarded and rebuilt on `LoadIndex`.
+
 ### `gracedb.WithIVFConfig(nClusters, nProbe int, iterations ...int) Option`
 
 Configures the IVF index: number of clusters and number of nearest clusters probed per query (`1 <= nProbe <= nClusters`), plus an optional maximum number of Lloyd k-means refinement iterations (`<= 0` or omitted uses the default 10). Defaults are 10 clusters, 3 probes and 10 iterations. Higher `nProbe` raises recall at the cost of scanning more vectors; persisted snapshots built with different parameters are discarded and rebuilt on `LoadIndex`. Invalid values fail `Open` with `types.ErrInvalidConfig`.
@@ -820,6 +824,10 @@ Knowledge record with versioning and auto-chunking.
 ### `types.ReembedResult`
 
 Result of `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll`: `Total`, `Migrated`, `Skipped`, `Dimension`, `Model`.
+
+### `types.HNSWConfig`
+
+HNSW index parameters: `M`, `EfConstruction`, `EfSearch` (defaults 16 / 64 / 50; fields <= 0 use defaults).
 
 ### `types.IVFConfig`
 

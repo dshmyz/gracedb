@@ -466,10 +466,12 @@ func (s *BadgerStore) LoadIndex(collectionName string) error {
 	// matches the collection's current dimension. Snapshots without dimension
 	// metadata (written by older versions) are treated as untrusted.
 	ivfClusters, ivfProbe, ivfIterations := s.ivfParams()
+	hnswM, hnswEfConstruction, hnswEfSearch := s.hnswParams()
 	if data, err := s.loadIndexSnapshot(coll.ID); err == nil && len(data) > 0 {
 		snapDim, dimErr := s.loadIndexSnapshotDim(coll.ID)
 		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil &&
-			index.MatchIVFParams(idx, ivfClusters, ivfProbe, ivfIterations) {
+			index.MatchIVFParams(idx, ivfClusters, ivfProbe, ivfIterations) &&
+			index.MatchHNSWParams(idx, hnswM, hnswEfConstruction, hnswEfSearch) {
 			ensureTrainedIndex(idx)
 			s.mu.Lock()
 			s.indexes[coll.ID] = idx
@@ -625,7 +627,41 @@ const (
 	defaultIVFClusters   = 10
 	defaultIVFProbe      = 3
 	defaultIVFIterations = 10
+
+	defaultHNSWM              = 16
+	defaultHNSWEfConstruction = 64
+	defaultHNSWEfSearch       = 50
 )
+
+// validateHNSWConfig checks HNSW parameters: nil or zero fields use defaults;
+// negative values are invalid.
+func validateHNSWConfig(cfg *types.HNSWConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.M < 0 || cfg.EfConstruction < 0 || cfg.EfSearch < 0 {
+		return fmt.Errorf("%w: invalid HNSW config: M=%d efConstruction=%d efSearch=%d (must be >= 0; 0 uses defaults %d/%d/%d)",
+			types.ErrInvalidConfig, cfg.M, cfg.EfConstruction, cfg.EfSearch,
+			defaultHNSWM, defaultHNSWEfConstruction, defaultHNSWEfSearch)
+	}
+	return nil
+}
+
+func (s *BadgerStore) hnswParams() (m, efConstruction, efSearch int) {
+	m, efConstruction, efSearch = defaultHNSWM, defaultHNSWEfConstruction, defaultHNSWEfSearch
+	if cfg := s.config.HNSWConfig; cfg != nil {
+		if cfg.M > 0 {
+			m = cfg.M
+		}
+		if cfg.EfConstruction > 0 {
+			efConstruction = cfg.EfConstruction
+		}
+		if cfg.EfSearch > 0 {
+			efSearch = cfg.EfSearch
+		}
+	}
+	return m, efConstruction, efSearch
+}
 
 // validateIVFConfig checks IVF parameters; nil config means defaults.
 func validateIVFConfig(cfg *types.IVFConfig) error {
@@ -657,11 +693,8 @@ func (s *BadgerStore) ivfParams() (nclusters, nprobe, iterations int) {
 func (s *BadgerStore) makeIndex(idxType string) index.Index {
 	switch idxType {
 	case "hnsw":
-		cfg := s.config.HNSWConfig
-		if cfg == nil {
-			cfg = &types.HNSWConfig{M: 16, EfConstruction: 64, EfSearch: 50}
-		}
-		return index.NewHNSW(cfg.M, cfg.EfConstruction, cfg.EfSearch)
+		m, efConstruction, efSearch := s.hnswParams()
+		return index.NewHNSW(m, efConstruction, efSearch)
 	case "ivf":
 		nclusters, nprobe, iterations := s.ivfParams()
 		ivf := index.NewIVFIndex(nclusters, nprobe)

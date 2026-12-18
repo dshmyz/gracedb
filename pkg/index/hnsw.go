@@ -288,6 +288,23 @@ func (h *HNSW) selectNeighbors(candidates map[string]float32, m int) map[string]
 // vector stored verbatim), so brute force is both correct and cheaper.
 const hnswExactScanThreshold = 64
 
+// MatchHNSWParams reports whether every HNSW index contained in idx (including
+// those nested inside a MultiIndex) uses the given M/EfConstruction/EfSearch.
+// Non-HNSW indexes always match.
+func MatchHNSWParams(idx Index, m, efConstruction, efSearch int) bool {
+	switch v := idx.(type) {
+	case *HNSW:
+		return v.m == m && v.efConstruction == efConstruction && v.efSearch == efSearch
+	case *MultiIndex:
+		for _, sub := range v.indexes {
+			if !MatchHNSWParams(sub, m, efConstruction, efSearch) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Search queries the index for the topK nearest neighbors.
 func (h *HNSW) Search(query []float32, topK int) ([]SearchResult, error) {
 	if h.enter == "" || len(h.vectors) == 0 || topK <= 0 {

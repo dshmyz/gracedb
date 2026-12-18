@@ -786,6 +786,10 @@ svc := memoryflow.New(db, planner, extractor,
 
 设置显式的模型标识用于向量空间校验，优先级高于嵌入器实现的 `types.ModelIdentifier`。
 
+### `gracedb.WithHNSWConfig(m, efConstruction, efSearch int) Option`
+
+配置 HNSW 索引：每节点最大邻居数、建索引候选列表大小、检索候选列表大小。`efSearch` 越大召回越高、距离计算越多；检索始终使用 `ef = max(efSearch, topK)`。字段 `<= 0` 使用默认值（16 / 64 / 50）；负数会让 `Open` 返回 `types.ErrInvalidConfig`。参数与已持久化快照不一致时，`LoadIndex` 会丢弃旧快照并按新参数重建。
+
 ### `gracedb.WithIVFConfig(nClusters, nProbe int, iterations ...int) Option`
 
 配置 IVF 索引的簇数、每次查询探测的最近簇数（`1 <= nProbe <= nClusters`），以及可选的 Lloyd k-means 质心迭代上限（省略或 `<= 0` 时默认 10）。默认 10 个簇、探测 3 个簇、10 次迭代。`nProbe` 越大召回越高、扫描向量越多；参数与已持久化快照不一致时，`LoadIndex` 会丢弃旧快照并按新参数重建。非法值会让 `Open` 返回 `types.ErrInvalidConfig`。
@@ -847,6 +851,10 @@ svc := memoryflow.New(db, planner, extractor,
 ### `types.ReembedResult`
 
 `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll` 的返回结果：`Total`、`Migrated`、`Skipped`、`Dimension`、`Model`。
+
+### `types.HNSWConfig`
+
+HNSW 索引参数：`M`、`EfConstruction`、`EfSearch`（默认 16 / 64 / 50；`<= 0` 的字段使用默认值）。
 
 ### `types.IVFConfig`
 
