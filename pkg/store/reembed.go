@@ -12,12 +12,24 @@ import (
 const reembedBatchSize = 64
 
 // ReembedCollection regenerates the vectors of every embedding that has stored
-// content in a collection using embedBatch. It updates the stored vectors, the
-// collection's recorded dimension, and rebuilds the in-memory index. Embeddings
-// without content cannot be re-embedded and are counted as skipped.
+// content in a collection using the default options. See
+// ReembedCollectionWithOptions for cancellation, batching and progress control.
 func (s *BadgerStore) ReembedCollection(collectionName string, embedBatch func(context.Context, []string) ([][]float32, error)) (*types.ReembedResult, error) {
+	return s.ReembedCollectionWithOptions(collectionName, embedBatch, nil)
+}
+
+// ReembedCollectionWithOptions regenerates the vectors of every embedding that
+// has stored content in a collection using embedBatch. It updates the stored
+// vectors, the collection's recorded dimension, and rebuilds the in-memory
+// index. Embeddings without content cannot be re-embedded and are counted as
+// skipped.
+func (s *BadgerStore) ReembedCollectionWithOptions(collectionName string, embedBatch func(context.Context, []string) ([][]float32, error), opts *types.ReembedOptions) (*types.ReembedResult, error) {
 	if embedBatch == nil {
 		return nil, types.ErrEmbedderNotConfigured
+	}
+	cfg := resolveReembedOptions(opts)
+	if err := cfg.ctx.Err(); err != nil {
+		return nil, err
 	}
 	coll, err := s.GetCollection(collectionName)
 	if err != nil {
@@ -58,7 +70,7 @@ func (s *BadgerStore) ReembedCollection(collectionName string, embedBatch func(c
 	for i, it := range items {
 		texts[i] = it.content
 	}
-	vectors, dim, err := embedInBatches(embedBatch, texts)
+	vectors, dim, err := embedInBatches(cfg, "collection:"+collectionName, embedBatch, texts)
 	if err != nil {
 		return nil, err
 	}
@@ -79,11 +91,24 @@ func (s *BadgerStore) ReembedCollection(collectionName string, embedBatch func(c
 }
 
 // ReembedMemoryBucket regenerates the vectors of every memory with stored
-// content in a memory bucket using embedBatch. It updates the stored vectors,
-// the bucket's recorded dimension and rebuilds the in-memory bucket index.
+// content in a memory bucket using the default options. See
+// ReembedMemoryBucketWithOptions for cancellation, batching and progress
+// control.
 func (s *BadgerStore) ReembedMemoryBucket(bucketID string, embedBatch func(context.Context, []string) ([][]float32, error)) (*types.ReembedResult, error) {
+	return s.ReembedMemoryBucketWithOptions(bucketID, embedBatch, nil)
+}
+
+// ReembedMemoryBucketWithOptions regenerates the vectors of every memory with
+// stored content in a memory bucket using embedBatch. It updates the stored
+// vectors, the bucket's recorded dimension and rebuilds the in-memory bucket
+// index.
+func (s *BadgerStore) ReembedMemoryBucketWithOptions(bucketID string, embedBatch func(context.Context, []string) ([][]float32, error), opts *types.ReembedOptions) (*types.ReembedResult, error) {
 	if embedBatch == nil {
 		return nil, types.ErrEmbedderNotConfigured
+	}
+	cfg := resolveReembedOptions(opts)
+	if err := cfg.ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	ids, err := s.scanBucketMemoryIDs(bucketID)
@@ -120,7 +145,7 @@ func (s *BadgerStore) ReembedMemoryBucket(bucketID string, embedBatch func(conte
 	for i, it := range items {
 		texts[i] = it.content
 	}
-	vectors, dim, err := embedInBatches(embedBatch, texts)
+	vectors, dim, err := embedInBatches(cfg, bucketID, embedBatch, texts)
 	if err != nil {
 		return nil, err
 	}
@@ -140,16 +165,40 @@ func (s *BadgerStore) ReembedMemoryBucket(bucketID string, embedBatch func(conte
 	return result, nil
 }
 
-func embedInBatches(embedBatch func(context.Context, []string) ([][]float32, error), texts []string) ([][]float32, int, error) {
-	ctx := context.Background()
+// reembedConfig is the resolved form of types.ReembedOptions.
+type reembedConfig struct {
+	ctx        context.Context
+	batchSize  int
+	onProgress func(types.ReembedProgress)
+}
+
+func resolveReembedOptions(opts *types.ReembedOptions) reembedConfig {
+	cfg := reembedConfig{ctx: context.Background(), batchSize: reembedBatchSize}
+	if opts == nil {
+		return cfg
+	}
+	if opts.Context != nil {
+		cfg.ctx = opts.Context
+	}
+	if opts.BatchSize > 0 {
+		cfg.batchSize = opts.BatchSize
+	}
+	cfg.onProgress = opts.OnProgress
+	return cfg
+}
+
+func embedInBatches(cfg reembedConfig, scope string, embedBatch func(context.Context, []string) ([][]float32, error), texts []string) ([][]float32, int, error) {
 	vectors := make([][]float32, 0, len(texts))
 	dim := 0
-	for start := 0; start < len(texts); start += reembedBatchSize {
-		end := start + reembedBatchSize
+	for start := 0; start < len(texts); start += cfg.batchSize {
+		if err := cfg.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		end := start + cfg.batchSize
 		if end > len(texts) {
 			end = len(texts)
 		}
-		batch, err := embedBatch(ctx, texts[start:end])
+		batch, err := embedBatch(cfg.ctx, texts[start:end])
 		if err != nil {
 			return nil, 0, err
 		}
@@ -167,6 +216,13 @@ func embedInBatches(embedBatch func(context.Context, []string) ([][]float32, err
 			}
 		}
 		vectors = append(vectors, batch...)
+		if cfg.onProgress != nil {
+			cfg.onProgress(types.ReembedProgress{Scope: scope, Done: end, Total: len(texts)})
+		}
+	}
+	// Do not apply a partial migration if cancellation raced with the last batch.
+	if err := cfg.ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	return vectors, dim, nil
 }

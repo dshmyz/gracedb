@@ -33,6 +33,32 @@ type ReembedResult struct {
 	Model     string // model identifier of the regenerated vectors ("" when none or unknown)
 }
 
+// ReembedProgress reports progress within one re-embedding scope. Done and
+// Total count records with stored content that are sent to the embedder;
+// records without content are not included. Scope is "collection:<name>" for
+// a collection and the bucket ID (e.g. "memory:user:u:default") for a memory
+// bucket.
+type ReembedProgress struct {
+	Scope string
+	Done  int
+	Total int
+}
+
+// ReembedOptions controls how a re-embedding operation runs. A nil
+// *ReembedOptions uses the defaults (Background context, batch size 64, no
+// progress callback).
+type ReembedOptions struct {
+	// Context cancels the operation between batches; cancellation is also
+	// passed to the embedder. Nil means context.Background().
+	Context context.Context
+	// BatchSize is the number of texts embedded per EmbedBatch call.
+	// Values <= 0 select the default of 64.
+	BatchSize int
+	// OnProgress, when non-nil, is called after each batch of the current
+	// scope has been embedded. It is never called while holding a store lock.
+	OnProgress func(ReembedProgress)
+}
+
 // SearchOptions controls how similarity and full-text searches behave.
 type SearchOptions struct {
 	TopK            int

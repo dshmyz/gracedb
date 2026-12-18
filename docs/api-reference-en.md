@@ -605,15 +605,49 @@ Geospatial filtering on embeddings with lat/lon metadata using Haversine distanc
 
 ### `(*DB).LoadIndex(collectionName string) error`
 
-Loads in-memory vector index for a collection. Prioritizes Badger snapshot, falls back to rebuild.
+Loads in-memory vector index for a collection. Prioritizes Badger snapshot, falls back to rebuild. Snapshots record the dimension they were built for (`idx:snapshot:dim:<cid>`); if the dimension no longer matches the collection's stored vectors, the snapshot is deleted and the index is rebuilt from matching vectors.
 
 ### `(*DB).SaveIndex(collectionName string) error`
 
-Persists in-memory index snapshot to Badger.
+Persists in-memory index snapshot to Badger, together with its dimension.
 
 ### `(*DB).RebuildIndex(collectionName string) error`
 
 Rebuilds FTS index. Clears old entries then rebuilds.
+
+---
+
+## Embedder Switching & Re-embedding
+
+Vectors are scoped to a vector space: the collection or memory bucket records the dimension (`dim:*`) and model identity (`model:*`) of its stored vectors. Writing or searching with a different dimension or model returns `types.ErrDimensionMismatch` or `types.ErrModelMismatch` until the existing data is migrated. Data written before this tracking existed (no `dim:*` key) has its dimension inferred from the first stored vector.
+
+### `(*DB).SetEmbedder(e types.Embedder) error`
+
+Hot-swaps the embedder on a live database. If the database was opened with `WithVectorDim`, switching to an embedder with a different dimension is rejected. The model identity is re-resolved from the new embedder (`ModelIdentifier.ModelID()`) or the `WithEmbedderModel` override.
+
+### `(*DB).SetEmbedderModel(model string)`
+
+Changes the model identifier used for vector-space validation on a live database, for embedders that cannot report a model identity themselves.
+
+### `(*DB).ReembedCollection(collectionName string) (*types.ReembedResult, error)`
+
+Regenerates all vectors with stored content in the collection using the current embedder, updates the recorded dimension/model, and rebuilds the in-memory index (dropping the stale snapshot). Entries without stored content are counted as `Skipped`; their old-dimension vectors are excluded from the vector index.
+
+### `(*DB).ReembedMemoryBucket(bucketID string) (*types.ReembedResult, error)`
+
+Same as `ReembedCollection` for a single memory bucket.
+
+### `(*DB).ReembedAll() (*types.ReembedResult, error)`
+
+Re-embeds every collection and every memory bucket with stored content and returns the summed result (`Total`, `Migrated`, `Skipped`, `Dimension`, `Model`).
+
+### `(*DB).ReembedCollectionWithOptions(collectionName string, opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+### `(*DB).ReembedMemoryBucketWithOptions(bucketID string, opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+### `(*DB).ReembedAllWithOptions(opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+Option variants of the above with cancellation, batch size and progress control. `ReembedOptions{Context, BatchSize, OnProgress}`: `Context` cancels between batches (and is passed to the embedder) and prevents a partial migration from being applied; `BatchSize` defaults to 64; `OnProgress` is called after each embedded batch with `types.ReembedProgress{Scope, Done, Total}` where `Scope` is `"collection:<name>"` or the memory bucket ID. A nil `opts` uses the defaults.
 
 ---
 
@@ -699,6 +733,10 @@ Adds a route. Caches utterance vectors automatically.
 
 Performs semantic routing, returns best matching route with confidence score.
 
+### `(*semanticrouter.Router).SetEmbedder(e types.Embedder) error`
+
+Hot-swaps the embedder, clears cached utterance vectors, and recomputes them lazily when the cached vector dimension no longer matches.
+
 ---
 
 ## Hindsight Strategy
@@ -730,6 +768,14 @@ Sets similarity function: `cosine` (default), `euclidean`.
 ### `gracedb.WithEmbedder(e types.Embedder) Option`
 
 Sets the embedder for text-to-vector operations.
+
+### `gracedb.WithVectorDim(dim int) Option`
+
+Fixes the expected embedding dimension. `Open` verifies it against the embedder's `Dimension()`, and every vector returned by the embedder is checked against it. `SetEmbedder` rejects an embedder of a different dimension.
+
+### `gracedb.WithEmbedderModel(model string) Option`
+
+Sets an explicit model identifier for vector-space validation. Takes precedence over an embedder implementing `types.ModelIdentifier`.
 
 ---
 
@@ -767,6 +813,18 @@ Memory search result with `Score`/`FinalScore` and ranking explanation fields:
 
 Knowledge record with versioning and auto-chunking.
 
+### `types.ReembedResult`
+
+Result of `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll`: `Total`, `Migrated`, `Skipped`, `Dimension`, `Model`.
+
+### `types.ReembedOptions` / `types.ReembedProgress`
+
+`ReembedOptions{Context context.Context, BatchSize int, OnProgress func(ReembedProgress)}` controls cancellation, batch size and progress for the `*WithOptions` re-embed APIs. `ReembedProgress{Scope string, Done, Total int}` reports progress within one scope (`"collection:<name>"` or a memory bucket ID).
+
+### `types.ModelIdentifier`
+
+Optional interface (`ModelID() string`) an embedder can implement to report its model identity. Used when `WithEmbedderModel` is not set.
+
 ### `types.Collection`
 
 Collection (namespace) info.
@@ -795,7 +853,8 @@ RDF term and triple.
 |-------|-------------|
 | `types.ErrNotFound` | Record not found |
 | `types.ErrCollectionExists` | Collection already exists |
-| `types.ErrDimensionMismatch` | Vector dimension mismatch |
+| `types.ErrDimensionMismatch` | Vector dimension mismatch (read, write, search, snapshot, or embedder output vs. configured `VectorDim`) |
+| `types.ErrModelMismatch` | Embedding model identity mismatch between stored vectors and current embedder |
 | `types.ErrInvalidVector` | Invalid vector (empty or nil) |
 | `types.ErrEmbedderNotConfigured` | Embedder not configured |
 | `types.ErrEmptyText` | Empty text |
@@ -820,6 +879,11 @@ RDF term and triple.
 | `rdf:p:<predicate>:<id>` | Predicate index |
 | `rdf:o:<object>:<id>` | Object index |
 | `idx:snapshot:<cid>` | Vector index snapshot |
+| `idx:snapshot:dim:<cid>` | Dimension the snapshot was built for (4-byte big-endian uint32) |
+| `dim:emb:<cid>` | Recorded embedding dimension for a collection |
+| `dim:mem:<bucketID>` | Recorded embedding dimension for a memory bucket |
+| `model:emb:<cid>` | Recorded embedding model identity for a collection |
+| `model:mem:<bucketID>` | Recorded embedding model identity for a memory bucket |
 | `sess:<id>` | Session |
 | `msg:<sessionID>:<msgID>` | Message |
 | `doc:<id>` | Document |

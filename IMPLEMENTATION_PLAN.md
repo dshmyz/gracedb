@@ -574,3 +574,24 @@ $ go test ./...     # ✅ 全部通过
 - **README.md**: 新建含快速开始、架构图、配置示例
 - **examples/main.go**: 重写演示所有 API（向量/文本/会话/知识/记忆/图/备份）
 - **examples/embedder_mock.go**: 固定维度 mock embedder
+
+### Phase 13：向量空间安全与热切换（已完成 ✅）
+
+#### 维度与模型校验
+- **维度元数据**: 集合/记忆桶记录 `dim:emb:*`、`dim:mem:*`；旧数据缺失时从首条向量推断
+- **模型身份**: 新增 `types.ModelIdentifier`（`ModelID()`）、`WithEmbedderModel`、`DB.SetEmbedderModel`，记录 `model:emb:*`、`model:mem:*`
+- **错误类型**: `types.ErrDimensionMismatch` / `types.ErrModelMismatch`，写入、检索、快照校验统一返回
+- **配置校验**: `WithVectorDim` 在 Open 与 `SetEmbedder` 时校验嵌入器维度，嵌入器输出逐批校验
+
+#### 迁移与热切换
+- **重嵌迁移**: `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll`（64 条一批），单事务替换向量并重建内存索引；无内容记录计入 `Skipped` 且旧维度向量排除出索引
+- **重嵌可观测性**: `*WithOptions` 变体支持 `types.ReembedOptions{Context, BatchSize, OnProgress}`，批次间取消且取消时不应用部分迁移，进度按作用域回调 `types.ReembedProgress{Scope, Done, Total}`
+- **热切换**: `DB.SetEmbedder` 并发安全切换嵌入器；`semanticrouter.Router.SetEmbedder` 清除缓存并在维度变化时惰性重算
+- **快照校验**: 快照附带 `idx:snapshot:dim:<cid>`，维度不符时删除快照并重建；重嵌与 Restore 会清理快照
+- **Restore 失效**: 恢复后清空内存索引并删除所有 `idx:snapshot:*` 键
+
+#### 并发与索引修复
+- **索引并发**: `BadgerStore.mu` 保护索引映射及读写操作（搜索取读锁、构建取写锁）
+- **阈值过滤**: 索引检索结果在返回前按 `SearchOptions.Threshold` 过滤
+- **索引序列化**: IVF/LSH 改为可 gob 序列化结构，LSH `Build(dim)` 重建桶，MultiIndex 增加长度前缀与魔数校验
+- **端到端测试**: `pkg/store/snapshot_e2e_test.go` 覆盖全部索引类型快照往返及模型切换后重嵌使快照失效

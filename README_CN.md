@@ -47,6 +47,7 @@ Embedder 接口、文本自动向量化、Quick 接口、向量 CRUD、HNSW/IVF/
 - **OpenTelemetry** — 核心操作自动 span 和指标上报
 - **KnowledgeMemory** — 融合记忆+知识召回，支持 Reflect/Consolidate
 - **AutoRetain** — 对话中自动提取事实并存储
+- **维度与模型安全** — 向量记录维度与模型身份，读写/检索不一致时返回类型化错误，`Reembed*` 可迁移旧数据
 
 ## 快速开始
 
@@ -106,6 +107,8 @@ db, _ := gracedb.Open("/tmp/data",
     gracedb.WithIndexTypes([]string{"hnsw", "lsh"}),    // 多索引混合搜索
     gracedb.WithSimilarity("cosine"),                   // cosine / euclidean
     gracedb.WithEmbedder(myEmbedder),                   // types.Embedder 接口实现
+    gracedb.WithVectorDim(1536),                        // 可选：固定并校验期望维度
+    gracedb.WithEmbedderModel("text-emb-3"),            // 可选：模型身份（或实现 types.ModelIdentifier）
 )
 ```
 
@@ -311,6 +314,42 @@ db.RebuildIndex("docs") // 重建 FTS 索引
 ```
 
 向量索引为**惰性加载**：首次搜索某集合时会在内存中自动根据持久化快照构建索引（或从存储向量重建），因此忘记调用 `LoadIndex` 不会静默退化为慢速全量扫描。仅当希望首次查询前索引已就绪时才需要 `LoadIndex`。
+
+快照会记录构建时的维度；加载时若维度不匹配，会丢弃快照并按当前维度的向量重建索引。重嵌会清除被迁移集合的旧快照。
+
+## 模型与维度切换
+
+每个集合和记忆桶都会记录已有向量的维度与模型身份。使用不同维度或模型的嵌入器写入或向量检索时，会返回 `types.ErrDimensionMismatch` / `types.ErrModelMismatch`，而不会 panic 或返回错误结果。
+
+```go
+// 可选：嵌入器实现 types.ModelIdentifier（ModelID() string）。
+db, err := gracedb.Open("/tmp/data", gracedb.WithEmbedder(embA))
+// ... 写入数据 ...
+
+// 运行时热切换新模型（维度可相同或不同）。
+if err := db.SetEmbedder(embB); err != nil { /* 配置了 WithVectorDim 且维度不同时返回 ErrDimensionMismatch */ }
+
+// 迁移旧数据前，检索会失败：
+_, err = db.Search("docs", query, opts) // ErrDimensionMismatch / ErrModelMismatch
+
+// 用当前嵌入器重嵌已存内容并重建索引：
+res, err := db.ReembedAll()
+// 也可按范围执行：db.ReembedCollection("docs")、db.ReembedMemoryBucket("memory:user:u1:default")
+// 支持取消、批量大小与进度回调：
+res, err = db.ReembedAllWithOptions(&types.ReembedOptions{
+    Context:   ctx,
+    BatchSize: 32,
+    OnProgress: func(p types.ReembedProgress) {
+        fmt.Printf("%s: %d/%d\n", p.Scope, p.Done, p.Total)
+    },
+})
+fmt.Println(res.Total, res.Migrated, res.Skipped, res.Dimension, res.Model)
+```
+
+注意：
+- 没有存储内容的记录无法重嵌，计入 `Skipped`，其旧维度向量不会进入向量索引。
+- 旧版本数据库缺少 `dim:*` 元数据时，会从第一条存储向量推断维度。
+- 无法自行报告模型身份的嵌入器可使用 `WithEmbedderModel` 或 `db.SetEmbedderModel`。
 
 ## 示例
 

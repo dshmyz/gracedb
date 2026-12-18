@@ -59,6 +59,7 @@ OpenTelemetry hooks.
 - **OpenTelemetry** — automatic spans and metrics on core operations
 - **KnowledgeMemory** — fused memory + knowledge recall with reflection and consolidation
 - **Auto-Retain** — automatic fact extraction during conversation
+- **Dimension & Model Safety** — vectors record their dimension and model identity; mismatched reads/writes return typed errors and `Reembed*` migrates existing data
 
 ## Quick Start
 
@@ -118,6 +119,8 @@ db, _ := gracedb.Open("/tmp/data",
     gracedb.WithIndexTypes([]string{"hnsw", "lsh"}), // multi-index hybrid
     gracedb.WithSimilarity("cosine"),       // cosine / euclidean
     gracedb.WithEmbedder(myEmbedder),       // types.Embedder interface
+    gracedb.WithVectorDim(1536),            // optional: fixes and validates expected dimension
+    gracedb.WithEmbedderModel("text-emb-3"),// optional: model identity (or implement types.ModelIdentifier)
 )
 ```
 
@@ -392,6 +395,42 @@ the in-memory index from its persisted snapshot (or rebuilds from stored vectors
 so forgetting to call `LoadIndex` no longer silently degrades to a slow full scan.
 `LoadIndex` is only needed if you want the index warm before the first query.
 
+Snapshots store the dimension they were built for; on load, a mismatched snapshot is discarded and the index is rebuilt from vectors of the current dimension. Re-embedding drops snapshots for the migrated collection.
+
+## Model & Dimension Switching
+
+Every collection and memory bucket records the dimension and model identity of its stored vectors. Writing or vector-searching with a different dimension or model fails with `types.ErrDimensionMismatch` / `types.ErrModelMismatch` instead of panicking or returning garbage.
+
+```go
+// Optional: embedder implements types.ModelIdentifier via ModelID() string.
+db, err := gracedb.Open("/tmp/data", gracedb.WithEmbedder(embA))
+// ... ingest data ...
+
+// Hot-swap to a new model at runtime (same or different dimension).
+if err := db.SetEmbedder(embB); err != nil { /* ErrDimensionMismatch if WithVectorDim is set */ }
+
+// Queries fail until existing data is migrated:
+_, err = db.Search("docs", query, opts) // ErrDimensionMismatch / ErrModelMismatch
+
+// Re-embed stored content with the current embedder and rebuild indexes:
+res, err := db.ReembedAll()
+// or scope it: db.ReembedCollection("docs"), db.ReembedMemoryBucket("memory:user:u1:default")
+// With cancellation, batch size and progress:
+res, err = db.ReembedAllWithOptions(&types.ReembedOptions{
+    Context:   ctx,
+    BatchSize: 32,
+    OnProgress: func(p types.ReembedProgress) {
+        fmt.Printf("%s: %d/%d\n", p.Scope, p.Done, p.Total)
+    },
+})
+fmt.Println(res.Total, res.Migrated, res.Skipped, res.Dimension, res.Model)
+```
+
+Notes:
+- Entries without stored content cannot be re-embedded; they are counted in `Skipped` and their old-dimension vectors are excluded from the vector index.
+- Databases from older versions without `dim:*` metadata infer the dimension from the first stored vector.
+- For embedders that cannot report a model identity, use `WithEmbedderModel` or `db.SetEmbedderModel`.
+
 ## Storage Key Format
 
 | Key Pattern | Purpose |
@@ -409,6 +448,9 @@ so forgetting to call `LoadIndex` no longer silently degrades to a slow full sca
 | `graph:edge:<id>` | Graph edge |
 | `rdf:t:<id>` | RDF triple |
 | `idx:snapshot:<cid>` | Vector index snapshot |
+| `idx:snapshot:dim:<cid>` | Dimension the snapshot was built for |
+| `dim:emb:<cid>` / `dim:mem:<bucket>` | Recorded embedding dimension (collection / memory bucket) |
+| `model:emb:<cid>` / `model:mem:<bucket>` | Recorded embedding model identity (collection / memory bucket) |
 | `sess:<id>` | Session |
 
 ## Examples

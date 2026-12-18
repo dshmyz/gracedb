@@ -545,18 +545,52 @@ server.RunStdio(context.Background())
 
 ### `(*DB).LoadIndex(collectionName string) error`
 
-为集合加载内存向量索引。优先从 Badger 快照恢复，失败则从向量重建。
+为集合加载内存向量索引。优先从 Badger 快照恢复，失败则从向量重建。快照会记录构建时的维度（`idx:snapshot:dim:<cid>`）；若与集合当前向量维度不一致，会删除快照并按维度匹配的向量重建索引。
 
 > **可选**：索引为惰性加载，首次搜索某集合会自动构建索引（快照或从向量重建），
 > 仅在想于首次查询前预热索引时才需显式调用 `LoadIndex`。
 
 ### `(*DB).SaveIndex(collectionName string) error`
 
-将内存索引快照持久化到 Badger。
+将内存索引快照及其维度持久化到 Badger。
 
 ### `(*DB).RebuildIndex(collectionName string) error`
 
 重建集合的 FTS 索引。先清理旧条目再重建。
+
+---
+
+## 嵌入器切换与重嵌
+
+向量属于特定的向量空间：集合或记忆桶会记录已有向量的维度（`dim:*`）和模型身份（`model:*`）。维度或模型不一致时，写入和向量检索返回 `types.ErrDimensionMismatch` 或 `types.ErrModelMismatch`，直到用重嵌 API 迁移旧数据。未记录维度元数据的旧数据（无 `dim:*` 键）会从第一条向量推断维度。
+
+### `(*DB).SetEmbedder(e types.Embedder) error`
+
+在运行中的数据库上热切换嵌入器。若打开时指定了 `WithVectorDim`，切换到不同维度的嵌入器会被拒绝。模型身份重新从新嵌入器的 `ModelIdentifier.ModelID()` 或 `WithEmbedderModel` 覆盖值解析。
+
+### `(*DB).SetEmbedderModel(model string)`
+
+在运行中的数据库上修改用于向量空间校验的模型标识（适用于无法自行报告模型身份的嵌入器）。
+
+### `(*DB).ReembedCollection(collectionName string) (*types.ReembedResult, error)`
+
+用当前嵌入器重新生成集合中所有有内容记录的向量，更新记录的维度/模型，并重建内存索引（清除过期快照）。没有内容的记录计入 `Skipped`，其旧维度向量不会进入向量索引。
+
+### `(*DB).ReembedMemoryBucket(bucketID string) (*types.ReembedResult, error)`
+
+对单个记忆桶执行与 `ReembedCollection` 相同的重嵌。
+
+### `(*DB).ReembedAll() (*types.ReembedResult, error)`
+
+重嵌所有集合和所有有内容的记忆桶，返回汇总结果（`Total`、`Migrated`、`Skipped`、`Dimension`、`Model`）。
+
+### `(*DB).ReembedCollectionWithOptions(collectionName string, opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+### `(*DB).ReembedMemoryBucketWithOptions(bucketID string, opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+### `(*DB).ReembedAllWithOptions(opts *types.ReembedOptions) (*types.ReembedResult, error)`
+
+以上 API 的可配置版本，支持取消、批量大小和进度回调。`ReembedOptions{Context, BatchSize, OnProgress}`：`Context` 在批次之间取消（同时传给嵌入器），且取消后不会应用部分迁移；`BatchSize` 默认 64；`OnProgress` 在每个批次嵌入完成后调用，参数为 `types.ReembedProgress{Scope, Done, Total}`，其中 `Scope` 为 `"collection:<name>"` 或记忆桶 ID。`opts` 为 nil 时使用默认值。
 
 ---
 
@@ -689,6 +723,10 @@ result, _ := router.Route(ctx, "记住这个用户喜欢咖啡")
 
 执行语义路由，返回最佳匹配路由和置信度分数。
 
+### `(*semanticrouter.Router).SetEmbedder(e types.Embedder) error`
+
+热切换嵌入器，清空已缓存的 utterance 向量；后续路由时若缓存向量维度与当前嵌入器不一致会自动重新计算。
+
 ### 词法路由
 
 `LexicalRouter` 基于关键词匹配（无需 Embedder），适合无向量模型的轻量场景。
@@ -739,6 +777,14 @@ svc := memoryflow.New(db, planner, extractor,
 ### `gracedb.WithEmbedder(e types.Embedder) Option`
 
 设置嵌入模型。实现 `types.Embedder` 接口即可接入任意向量模型。
+
+### `gracedb.WithVectorDim(dim int) Option`
+
+固定期望的向量维度。`Open` 会校验它与嵌入器的 `Dimension()` 一致，并且嵌入器返回的每个向量都会按该维度检查。`SetEmbedder` 会拒绝不同维度的嵌入器。
+
+### `gracedb.WithEmbedderModel(model string) Option`
+
+设置显式的模型标识用于向量空间校验，优先级高于嵌入器实现的 `types.ModelIdentifier`。
 
 ### `types.DefaultConfig() *types.Config`
 
@@ -794,6 +840,18 @@ svc := memoryflow.New(db, planner, extractor,
 
 知识记录，支持版本管理和自动分块。
 
+### `types.ReembedResult`
+
+`ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll` 的返回结果：`Total`、`Migrated`、`Skipped`、`Dimension`、`Model`。
+
+### `types.ReembedOptions` / `types.ReembedProgress`
+
+`ReembedOptions{Context context.Context, BatchSize int, OnProgress func(ReembedProgress)}` 控制 `*WithOptions` 重嵌 API 的取消、批量大小和进度回调。`ReembedProgress{Scope string, Done, Total int}` 报告单个作用域内的进度（`"collection:<name>"` 或记忆桶 ID）。
+
+### `types.ModelIdentifier`
+
+嵌入器可选择实现的接口（`ModelID() string`），用于报告模型身份。未设置 `WithEmbedderModel` 时生效。
+
 ### `types.Session` / `types.Message`
 
 会话和消息模型。
@@ -818,7 +876,8 @@ RDF 术语和三元组。
 |------|------|
 | `types.ErrNotFound` | 记录不存在 |
 | `types.ErrCollectionExists` | 集合已存在 |
-| `types.ErrDimensionMismatch` | 向量维度不匹配 |
+| `types.ErrDimensionMismatch` | 向量维度不匹配（读写、检索、快照或嵌入器输出与 `VectorDim` 不一致） |
+| `types.ErrModelMismatch` | 已有向量的嵌入模型身份与当前嵌入器不一致 |
 | `types.ErrInvalidVector` | 无效向量（空或 nil） |
 | `types.ErrEmbedderNotConfigured` | 未配置 Embedder |
 | `types.ErrEmptyText` | 空文本 |
@@ -845,6 +904,11 @@ RDF 术语和三元组。
 | `rdf:p:<predicate>:<id>` | 谓词索引 |
 | `rdf:o:<object>:<id>` | 客体索引 |
 | `idx:snapshot:<collectionID>` | 向量索引快照 |
+| `idx:snapshot:dim:<collectionID>` | 快照构建时的维度（4 字节大端 uint32） |
+| `dim:emb:<collectionID>` | 集合记录的向量维度 |
+| `dim:mem:<bucketID>` | 记忆桶记录的向量维度 |
+| `model:emb:<collectionID>` | 集合记录的嵌入模型身份 |
+| `model:mem:<bucketID>` | 记忆桶记录的嵌入模型身份 |
 | `sess:<id>` | 会话 |
 | `msg:<sessionID>:<msgID>` | 消息 |
 | `doc:<id>` | 文档 |
