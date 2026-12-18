@@ -418,9 +418,7 @@ func TestReembedCollection_SkippedOldVectorsExcludedFromSearch(t *testing.T) {
 	assertOnlyMigrated("after rebuild")
 
 	// Nor must a cold LoadIndex rebuild.
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 	if err := s.LoadIndex("c"); err != nil {
 		t.Fatal(err)
 	}

@@ -72,9 +72,7 @@ func TestSnapshotRoundTrip_AllIndexTypes(t *testing.T) {
 			}
 
 			// Simulate a cold start: drop the in-memory index, then search.
-			s.mu.Lock()
-			delete(s.indexes, coll.ID)
-			s.mu.Unlock()
+			s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 
 			results, err := s.Search("c", []float32{1, 0, 0}, types.SearchOptions{
 				TopK:            1,
@@ -88,9 +86,7 @@ func TestSnapshotRoundTrip_AllIndexTypes(t *testing.T) {
 			}
 
 			// The index must have been restored from the snapshot.
-			s.mu.RLock()
-			restored := s.indexes[coll.ID]
-			s.mu.RUnlock()
+			restored := s.idxManager.Ready(collectionIndexKey(coll.ID))
 			if restored == nil || restored.Len() != len(vectors) {
 				t.Fatalf("expected restored index with %d vectors, got %v", len(vectors), restored)
 			}
@@ -146,9 +142,7 @@ func TestReembedModelSwitch_InvalidatesSnapshot(t *testing.T) {
 	}
 
 	// Cold load rebuilds from the re-embedded vectors and searches work again.
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 	results, err := s.Search("c", []float32{1, 0, 0}, types.SearchOptions{
 		TopK:            1,
 		UseVectorSearch: true,

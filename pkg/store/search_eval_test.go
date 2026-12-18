@@ -144,9 +144,7 @@ func TestSearchEval_SnapshotRoundTripParity(t *testing.T) {
 
 			// Simulate a cold start: drop the in-memory index and search again;
 			// the lazy loader must restore from the persisted snapshot.
-			s.mu.Lock()
-			delete(s.indexes, coll.ID)
-			s.mu.Unlock()
+			s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 			for qi, q := range queries {
 				results, err := s.Search("eval", q, types.SearchOptions{
 					TopK:            evalTopK,
@@ -401,15 +399,16 @@ func TestSearchEval_FlatFallbackParity(t *testing.T) {
 	}
 
 	// Replace the resident index with an empty Flat index: searchLoadedIndex
-	// reports "not usable" (Len == 0), maybeLoadIndex sees the map entry and
-	// returns true, so vectorSearch falls through to the flat-scan fallback.
-	s.mu.Lock()
-	s.indexes[coll.ID] = index.NewFlat()
-	s.mu.Unlock()
+	// reports "not usable" (Len == 0), so vectorSearch falls through to the
+	// flat-scan fallback.
+	key := collectionIndexKey(coll.ID)
+	entry := s.idxManager.getOrCreate(key)
+	entry.mu.Lock()
+	entry.idx = index.NewFlat()
+	entry.state = indexReady
+	entry.mu.Unlock()
 	t.Cleanup(func() {
-		s.mu.Lock()
-		delete(s.indexes, coll.ID)
-		s.mu.Unlock()
+		s.idxManager.Delete(key)
 	})
 
 	for qi, q := range queries {
@@ -483,9 +482,7 @@ func TestSearchEval_HybridStable(t *testing.T) {
 	first := runHybrid()
 
 	// Cold reload must yield identical hybrid results.
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 	second := runHybrid()
 
 	for qi := range first {

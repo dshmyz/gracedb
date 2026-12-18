@@ -50,9 +50,7 @@ func TestIVFIndexAutoTrainsOnLoadAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 	results, err := s.Search("eval", queries[0], types.SearchOptions{
 		TopK:            evalTopK,
 		UseVectorSearch: true,

@@ -112,15 +112,14 @@ func (s *BadgerStore) DeleteCollection(name string) error {
 		return err
 	}
 
-	// Remove in-memory index.
-	delete(s.indexes, coll.ID)
-
-	return s.Update(func(tx KVTxn) error {
+	if err := s.Update(func(tx KVTxn) error {
 		prefixes := [][]byte{
 			[]byte(fmt.Sprintf("emb:%s:", coll.ID)),
 			[]byte(fmt.Sprintf("emb:vec:%s:", coll.ID)),
 			[]byte(fmt.Sprintf("emb:content:%s:", coll.ID)),
 			[]byte(fmt.Sprintf("idx:snapshot:%s", coll.ID)),
+			[]byte(knowPrefix + coll.ID + ":"),
+			[]byte(knowChunkPrefix + coll.ID + ":"),
 		}
 
 		for _, prefix := range prefixes {
@@ -138,13 +137,22 @@ func (s *BadgerStore) DeleteCollection(name string) error {
 		if err := deleteFTSCollection(tx, coll.ID); err != nil {
 			return err
 		}
+		if err := deleteKnowledgeCollectionFTSTxn(tx, coll.ID); err != nil {
+			return err
+		}
 
 		tx.Delete([]byte(colPrefix + name))
 		tx.Delete(embeddingDimKey(coll.ID))
 		tx.Delete(embeddingModelKey(coll.ID))
 		tx.Delete(idxSnapshotDimKey(coll.ID))
+		tx.Delete(idxSnapshotEpochKey(coll.ID))
+		tx.Delete(collectionIndexEpochKey(coll.ID))
 		return tx.Delete([]byte(colIdxPrefix + coll.ID))
-	})
+	}); err != nil {
+		return err
+	}
+	s.idxManager.Delete(collectionIndexKey(coll.ID))
+	return nil
 }
 
 func toNotFound(err error) error {
@@ -164,7 +172,10 @@ func deleteFTSCollection(tx KVTxn, collectionID string) error {
 		key := it.Key()
 		// Key format: fts:{token}:{collectionID}:{embID}
 		// Check if key contains :collectionID: after the fts:{token} part.
-		if idx := indexAfterPrefix(key, collector); idx >= 0 {
+		// Legacy knowledge keys (with a second suffix segment) are removed by
+		// deleteKnowledgeCollectionFTSTxn instead.
+		keyStr := string(key)
+		if idx := indexAfterPrefix(key, collector); idx >= 0 && !isLegacyKnowledgeFTSKey(keyStr, collector) {
 			k := make([]byte, len(key))
 			copy(k, key)
 			tx.Delete(k)

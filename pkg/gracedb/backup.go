@@ -42,6 +42,11 @@ func (db *DB) Restore(backupPath string) error {
 	if err := db.store_.Restore(r); err != nil {
 		return fmt.Errorf("kv restore: %w", err)
 	}
+	if db.rdf_ != nil {
+		if err := db.rdf_.ReloadNamespaces(); err != nil {
+			return fmt.Errorf("reload rdf namespaces: %w", err)
+		}
+	}
 
 	// Rebuild all collection indexes after restore.
 	colls, err := db.store_.ListCollections()

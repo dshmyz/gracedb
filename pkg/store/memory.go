@@ -165,7 +165,7 @@ func (s *BadgerStore) SaveMemory(req types.MemorySaveRequest) (*types.MemoryReco
 		return nil, err
 	}
 	if len(req.Vector) > 0 {
-		s.upsertMemoryIndex(bucketID, req.MemoryID, req.Vector)
+		s.idxManager.Upsert(memoryIndexKey(bucketID), req.MemoryID, req.Vector)
 	}
 	return record, err
 }
@@ -252,14 +252,18 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 		}
 		vecKey := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, req.MemoryID))
 		if req.Vector != nil {
-			if len(req.Vector) > 0 {
-				if err := checkDimTxn(tx,
-					memoryDimKey(bucketID),
-					memoryModelKey(bucketID),
-					[]byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)),
-					len(req.Vector), s.embedderModel()); err != nil {
+			if len(req.Vector) == 0 {
+				if err := tx.Delete(vecKey); err != nil {
 					return err
 				}
+				return clearMemoryDimIfNoVectorsTxn(tx, bucketID)
+			}
+			if err := checkDimTxn(tx,
+				memoryDimKey(bucketID),
+				memoryModelKey(bucketID),
+				[]byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)),
+				len(req.Vector), s.embedderModel()); err != nil {
+				return err
 			}
 			return tx.Set(vecKey, vectorToBytes(req.Vector))
 		}
@@ -268,7 +272,11 @@ func (s *BadgerStore) UpdateMemory(req types.MemoryUpdateRequest) (*types.Memory
 	if err == nil && req.Vector != nil && record != nil {
 		bucketID, bucketErr := s.memoryBucketID(record.ID)
 		if bucketErr == nil {
-			s.upsertMemoryIndex(bucketID, record.ID, req.Vector)
+			if len(req.Vector) == 0 {
+				s.idxManager.Remove(memoryIndexKey(bucketID), record.ID)
+			} else {
+				s.idxManager.Upsert(memoryIndexKey(bucketID), record.ID, req.Vector)
+			}
 		}
 	}
 	return record, err
@@ -279,8 +287,10 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(tx KVTxn) error {
-		bucketID, err := extractBucketIDFromMemoryID(tx, memoryID)
+	var bucketID string
+	if err := s.Update(func(tx KVTxn) error {
+		var err error
+		bucketID, err = extractBucketIDFromMemoryID(tx, memoryID)
 		if err != nil {
 			if err == ErrKVNotFound {
 				return types.ErrNotFound
@@ -299,11 +309,12 @@ func (s *BadgerStore) DeleteMemory(memoryID string) error {
 		if err := deleteMemoryFTSEntries(tx, bucketID, memoryID); err != nil {
 			return err
 		}
-		if idx, ok := s.memoryIndexes[bucketID]; ok {
-			idx.RemoveVector(memoryID)
-		}
 		return clearMemoryDimIfEmptyTxn(tx, bucketID)
-	})
+	}); err != nil {
+		return err
+	}
+	s.idxManager.Remove(memoryIndexKey(bucketID), memoryID)
+	return nil
 }
 
 // SearchMemory searches memories in a bucket using semantic and lexical signals.
@@ -795,35 +806,18 @@ func (s *BadgerStore) loadMemory(tx KVTxn, memoryID string) (*types.MemoryRecord
 	return record, nil
 }
 
-func (s *BadgerStore) upsertMemoryIndex(bucketID, memoryID string, vector []float32) {
-	if len(vector) == 0 {
-		return
-	}
-	idx, ok := s.memoryIndexes[bucketID]
-	if !ok {
-		idx = s.newIndex()
-		s.memoryIndexes[bucketID] = idx
-	}
-	if idx == nil {
-		return
-	}
-	idx.RemoveVector(memoryID)
-	idx.Insert(vector, memoryID)
-	ensureTrainedIndex(idx)
-}
-
 func (s *BadgerStore) searchMemoryVectors(ctx context.Context, bucketID string, query []float32, topK int) (map[string]float32, error) {
 	if topK <= 0 {
 		topK = 5
 	}
 
-	s.mu.RLock()
-	idx := s.memoryIndexes[bucketID]
-	if idx != nil && idx.Len() > 0 {
-		raw, err := idx.Search(query, topK)
+	key := memoryIndexKey(bucketID)
+	searchIndex := func() (map[string]float32, bool, error) {
+		s.mu.RLock()
+		raw, used, err := s.idxManager.Search(key, query, topK, false)
 		s.mu.RUnlock()
-		if err != nil {
-			return nil, err
+		if err != nil || !used {
+			return nil, used, err
 		}
 		out := make(map[string]float32, len(raw))
 		for _, r := range raw {
@@ -831,9 +825,24 @@ func (s *BadgerStore) searchMemoryVectors(ctx context.Context, bucketID string, 
 				out[r.ID] = r.Score
 			}
 		}
+		return out, true, nil
+	}
+
+	if out, used, err := searchIndex(); err != nil {
+		return nil, err
+	} else if used {
 		return out, nil
 	}
-	s.mu.RUnlock()
+
+	// Lazy hydration: build a complete bucket index from persisted vectors on
+	// first search after a cold start, then serve the query from it.
+	if err := s.idxManager.Ensure(ctx, key); err == nil {
+		if out, used, err := searchIndex(); err != nil {
+			return nil, err
+		} else if used {
+			return out, nil
+		}
+	}
 
 	vectors, err := s.readMemoryVectors(ctx, bucketID)
 	if err != nil {
@@ -878,7 +887,11 @@ func (s *BadgerStore) readMemoryVectors(ctx context.Context, bucketID string) (m
 			count++
 			key := it.Key()
 			memoryID := string(key[len(prefix):])
-			vectors[memoryID] = bytesToVector(it.Value())
+			vec := bytesToVector(it.Value())
+			if len(vec) == 0 {
+				continue
+			}
+			vectors[memoryID] = vec
 		}
 		return nil
 	})

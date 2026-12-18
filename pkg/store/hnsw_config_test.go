@@ -21,9 +21,7 @@ func TestHNSWConfig_AppliedToIndex(t *testing.T) {
 		t.Fatalf("load index: %v", err)
 	}
 	coll, _ := s.GetCollection("eval")
-	s.mu.RLock()
-	idx := s.indexes[coll.ID]
-	s.mu.RUnlock()
+	idx := s.idxManager.Ready(collectionIndexKey(coll.ID))
 	if !index.MatchHNSWParams(idx, 24, 100, 80) {
 		t.Fatal("expected HNSW index configured with M=24 EfConstruction=100 EfSearch=80")
 	}
@@ -41,9 +39,7 @@ func TestHNSWConfig_ZeroFieldsUseDefaults(t *testing.T) {
 		t.Fatalf("load index: %v", err)
 	}
 	coll, _ := s.GetCollection("eval")
-	s.mu.RLock()
-	idx := s.indexes[coll.ID]
-	s.mu.RUnlock()
+	idx := s.idxManager.Ready(collectionIndexKey(coll.ID))
 	if !index.MatchHNSWParams(idx, 32, 64, 50) {
 		t.Fatal("expected zero EfConstruction/EfSearch to use defaults 64/50")
 	}
@@ -120,9 +116,7 @@ func TestHNSWConfig_SnapshotWithDifferentParamsIsRebuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2.mu.RLock()
-	idx := s2.indexes[coll.ID]
-	s2.mu.RUnlock()
+	idx := s2.idxManager.Ready(collectionIndexKey(coll.ID))
 	if !index.MatchHNSWParams(idx, 32, 128, 100) {
 		t.Fatal("snapshot with old HNSW params must be discarded and index rebuilt with new params")
 	}

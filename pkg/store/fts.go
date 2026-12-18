@@ -221,7 +221,9 @@ func (s *BadgerStore) RebuildFTSIndex(collectionName string) error {
 	})
 }
 
-// deleteCollectionFTSTxn removes every fts: key belonging to a collection.
+// deleteCollectionFTSTxn removes every embedding fts: key belonging to a
+// collection. Legacy knowledge-chunk keys that shared this namespace are left
+// to deleteKnowledgeCollectionFTSTxn.
 func deleteCollectionFTSTxn(tx KVTxn, collectionID string) error {
 	it := tx.NewIterator([]byte(ftsPrefix))
 	defer it.Close()
@@ -229,7 +231,8 @@ func deleteCollectionFTSTxn(tx KVTxn, collectionID string) error {
 	marker := ":" + collectionID + ":"
 	for ; it.Valid(); it.Next() {
 		key := it.Key()
-		if strings.Contains(string(key), marker) {
+		keyStr := string(key)
+		if strings.Contains(keyStr, marker) && !isLegacyKnowledgeFTSKey(keyStr, marker) {
 			c := make([]byte, len(key))
 			copy(c, key)
 			keys = append(keys, c)
@@ -408,6 +411,9 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 							continue
 						}
 						embID := rest[idx+len(collectionMarker):]
+						if strings.Contains(embID, ":") {
+							continue // legacy knowledge-chunk key
+						}
 						val := it.Value()
 						if len(val) > 0 {
 							docScores[embID] += float64(val[0])
@@ -423,6 +429,9 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 					for ; it.Valid(); it.Next() {
 						key := it.Key()
 						embID := string(key[suffix:])
+						if strings.Contains(embID, ":") {
+							continue // legacy knowledge-chunk key
+						}
 						// Read stored TF count from value.
 						val := it.Value()
 						if len(val) > 0 {
@@ -575,6 +584,9 @@ func (s *BadgerStore) getDocScoresForTerm(collectionID, term string) (map[string
 		for ; it.Valid(); it.Next() {
 			key := it.Key()
 			embID := string(key[suffix:])
+			if strings.Contains(embID, ":") {
+				continue // legacy knowledge-chunk key
+			}
 			val := it.Value()
 			if len(val) > 0 {
 				scores[embID] += float64(val[0])
@@ -604,6 +616,9 @@ func (s *BadgerStore) collectTerms(collectionID string) []string {
 			idx := strings.Index(rest, collectionMarker)
 			if idx < 0 {
 				continue
+			}
+			if strings.Contains(rest[idx+len(collectionMarker):], ":") {
+				continue // legacy knowledge-chunk key
 			}
 			term := rest[:idx]
 			terms[term] = true

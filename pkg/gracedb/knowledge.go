@@ -32,3 +32,9 @@ func (db *DB) DeleteKnowledge(collectionName, knowledgeID string) error {
 func (db *DB) SearchKnowledge(collectionName, query string, topK int) (*types.KnowledgeSearchResponse, error) {
 	return db.store_.SearchKnowledge(collectionName, query, topK)
 }
+
+// RebuildKnowledgeFTSIndex rebuilds a collection's knowledge FTS index from
+// stored chunks.
+func (db *DB) RebuildKnowledgeFTSIndex(collectionName string) error {
+	return db.store_.RebuildKnowledgeFTSIndex(collectionName)
+}

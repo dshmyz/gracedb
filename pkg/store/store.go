@@ -10,21 +10,18 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/dshmyz/gracedb/pkg/index"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
 // BadgerStore is the Badger-backed storage layer for gracedb.
 type BadgerStore struct {
-	db      *badger.DB
-	kv      KVBackend
-	config  *types.Config
-	mu      sync.RWMutex
-	indexes map[string]index.Index // collectionID → in-memory vector index
-	// bucketID -> in-memory semantic memory index
-	memoryIndexes map[string]index.Index
-	idxType       string   // "hnsw" / "ivf" / "flat" / "lsh"
-	idxTypes      []string // multi-index types
+	db         *badger.DB
+	kv         KVBackend
+	config     *types.Config
+	mu         sync.RWMutex
+	idxManager *indexManager // single owner of collection and memory indexes
+	idxType    string        // "hnsw" / "ivf" / "flat" / "lsh"
+	idxTypes   []string      // multi-index types
 
 	// vectorModel is the model identifier used to validate and record the
 	// vector space of collections and memory buckets. Empty disables model
@@ -83,13 +80,12 @@ func NewWithKV(cfg *types.Config, kv KVBackend) (*BadgerStore, error) {
 	}
 
 	st := &BadgerStore{
-		kv:            kv,
-		config:        cfg,
-		indexes:       make(map[string]index.Index),
-		memoryIndexes: make(map[string]index.Index),
-		idxType:       idxType,
-		idxTypes:      cfg.IndexTypes,
+		kv:       kv,
+		config:   cfg,
+		idxType:  idxType,
+		idxTypes: cfg.IndexTypes,
 	}
+	st.idxManager = newIndexManager(st.loadManagedIndex)
 	st.SetMemoryStrengthConfig(cfg.StrengthConfig)
 	return st, nil
 }
@@ -195,10 +191,7 @@ func (s *BadgerStore) Restore(r io.Reader) error {
 		return err
 	}
 
-	s.mu.Lock()
-	s.indexes = make(map[string]index.Index)
-	s.memoryIndexes = make(map[string]index.Index)
-	s.mu.Unlock()
+	s.idxManager.Clear()
 
 	return s.Update(func(tx KVTxn) error {
 		it := tx.NewIterator([]byte(idxSnapshotPrefix))
@@ -377,11 +370,7 @@ func (s *BadgerStore) DeleteMemoryDirect(memoryID string) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if idx, ok := s.memoryIndexes[bucketID]; ok {
-		idx.RemoveVector(memoryID)
-	}
-	s.mu.Unlock()
+	s.idxManager.Remove(memoryIndexKey(bucketID), memoryID)
 	return nil
 }
 

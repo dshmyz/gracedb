@@ -85,3 +85,24 @@ func TestDB_Backup_InvalidPath(t *testing.T) {
 		t.Fatal("expected error for invalid backup path")
 	}
 }
+
+func TestDB_Restore_ReloadsRDFNamespaces(t *testing.T) {
+	db := testDB(t)
+	if err := db.RDF().RegisterNamespace("ex", "https://example.org/"); err != nil {
+		t.Fatalf("register namespace: %v", err)
+	}
+
+	backupPath := filepath.Join(t.TempDir(), "gracedb.backup")
+	if err := db.Backup(backupPath); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+
+	db2 := testDB(t, WithPath(t.TempDir()))
+	if err := db2.Restore(backupPath); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	if got := db2.RDF().ExpandPrefix("ex:Alice"); got != "https://example.org/Alice" {
+		t.Fatalf("expected restored namespace expansion, got %q", got)
+	}
+}

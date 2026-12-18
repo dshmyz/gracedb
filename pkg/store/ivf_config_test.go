@@ -27,9 +27,7 @@ func TestIVFConfig_NProbeAllClustersGivesExactRecall(t *testing.T) {
 		t.Fatalf("load index: %v", err)
 	}
 	coll, _ := s.GetCollection("eval")
-	s.mu.RLock()
-	idx := s.indexes[coll.ID]
-	s.mu.RUnlock()
+	idx := s.idxManager.Ready(collectionIndexKey(coll.ID))
 	if !index.MatchIVFParams(idx, 10, 10, 10) {
 		t.Fatalf("expected IVF index configured with 10 clusters / nprobe 10")
 	}
@@ -132,9 +130,7 @@ func TestIVFConfig_SnapshotWithDifferentParamsIsRebuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2.mu.RLock()
-	idx := s2.indexes[coll.ID]
-	s2.mu.RUnlock()
+	idx := s2.idxManager.Ready(collectionIndexKey(coll.ID))
 	if !index.MatchIVFParams(idx, 5, 2, 10) {
 		t.Fatal("snapshot with old IVF params must be discarded and index rebuilt with new params")
 	}

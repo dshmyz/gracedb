@@ -53,9 +53,7 @@ func TestLoadIndex_RejectsLegacySnapshotWithoutDimension(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 
 	results, err := s.Search("c", []float32{1, 0, 0}, types.SearchOptions{
 		TopK:            1,
@@ -105,9 +103,7 @@ func TestLoadIndex_RejectsSnapshotWithMismatchedDimension(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 
 	results, err := s.Search("c", []float32{1, 0, 0, 0}, types.SearchOptions{
 		TopK:            1,
@@ -149,13 +145,11 @@ func TestRebuildVectorIndex_SkipsMismatchedDimensions(t *testing.T) {
 	if err := s.RebuildVectorIndex("c"); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.RLock()
-	idx, ok := s.indexes[coll.ID]
+	idx := s.idxManager.Ready(collectionIndexKey(coll.ID))
 	var length int
-	if ok && idx != nil {
+	if idx != nil {
 		length = idx.Len()
 	}
-	s.mu.RUnlock()
 	if length != 1 {
 		t.Fatalf("expected only the matching-dimension vector to be indexed, got %d", length)
 	}

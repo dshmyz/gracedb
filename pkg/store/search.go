@@ -116,28 +116,13 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 	return results, nil
 }
 
-// searchLoadedIndex runs a query against an already-loaded in-memory index
-// while holding the store's read lock. The bool result is false when no usable
-// index is resident, so the caller can fall back to lazy recovery or a scan.
+// searchLoadedIndex runs a query against an already-loaded in-memory index.
+// The bool result is false when no usable index is resident, so the caller can
+// fall back to lazy recovery or a scan.
 func (s *BadgerStore) searchLoadedIndex(collectionID string, query []float32, topK int, hasFilter bool) ([]index.SearchResult, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	idx, ok := s.indexes[collectionID]
-	if !ok || idx.Len() == 0 {
-		return nil, false, nil
-	}
-	// When metadata/doc/ACL filters are active, request the full candidate
-	// set so filtering does not drop valid matches that fall outside TopK
-	// (filtering must happen before truncation to preserve recall).
-	fetchK := topK
-	if hasFilter {
-		fetchK = idx.Len()
-	}
-	results, err := idx.Search(query, fetchK)
-	if err != nil {
-		return nil, true, err
-	}
-	return results, true, nil
+	return s.idxManager.Search(collectionIndexKey(collectionID), query, topK, hasFilter)
 }
 
 // indexResultsToEmbeddings applies the score threshold and metadata/doc/ACL
@@ -179,7 +164,7 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 	// from the stored snapshot or directly from vectors before falling back to
 	// a full scan. This removes the performance trap of accidentally searching
 	// a cold collection. The index is kept in memory for subsequent searches.
-	if s.maybeLoadIndex(collectionID) {
+	if s.maybeLoadIndex(ctx, collectionID) {
 		if results, used, err := s.searchLoadedIndex(collectionID, query, opts.TopK, hasFilter); err != nil {
 			return nil, err
 		} else if used {
@@ -426,94 +411,29 @@ func rrfFusion(s *BadgerStore, collectionID string, vectorResults, ftsResults []
 }
 
 // maybeLoadIndex attempts to populate an in-memory vector index for a
-// collection ID if one is not already loaded. It resolves the collection name
-// from the ID, so callers working with a collectionID can trigger the same
-// snapshot-or-rebuild recovery as LoadIndex without holding the name. It
-// returns true if a usable index became available; false when there is nothing
-// to load (no collection / no vectors) or the load failed (in which case the
-// caller should fall back to a flat scan).
-func (s *BadgerStore) maybeLoadIndex(collectionID string) bool {
-	s.mu.RLock()
-	_, ok := s.indexes[collectionID]
-	s.mu.RUnlock()
-	if ok {
+// collection ID if one is not already loaded. It returns true if a usable index
+// became available; false when there is nothing to load or the load failed (in
+// which case the caller should fall back to a flat scan).
+func (s *BadgerStore) maybeLoadIndex(ctx context.Context, collectionID string) bool {
+	key := collectionIndexKey(collectionID)
+	if s.idxManager.Usable(key) {
 		return true
 	}
-
-	coll, err := s.GetCollectionByID(collectionID)
-	if err != nil {
+	if err := s.idxManager.Ensure(ctx, key); err != nil {
 		return false
 	}
-	// LoadIndex takes a collection name; failures here are non-fatal because a
-	// flat scan remains the safe fallback.
-	if err := s.LoadIndex(coll.Name); err != nil {
-		return false
-	}
-
-	s.mu.RLock()
-	idx, ok := s.indexes[collectionID]
-	s.mu.RUnlock()
-	return ok && idx != nil && idx.Len() > 0
+	return s.idxManager.Usable(key)
 }
 
-// LoadIndex builds an in-memory index for a collection, loading from snapshot or rebuilding.
+// LoadIndex force-loads an in-memory index for a collection, preferring a valid
+// snapshot and otherwise rebuilding from stored vectors. The new complete
+// index atomically replaces any resident one.
 func (s *BadgerStore) LoadIndex(collectionName string) error {
 	coll, err := s.GetCollection(collectionName)
 	if err != nil {
 		return err
 	}
-
-	idx := s.newIndex()
-	if idx == nil {
-		return nil
-	}
-
-	dim, err := s.collectionDim(coll.ID)
-	if err != nil {
-		return err
-	}
-
-	// Try loading snapshot from Badger, but only when its recorded dimension
-	// matches the collection's current dimension. Snapshots without dimension
-	// metadata (written by older versions) are treated as untrusted.
-	ivfClusters, ivfProbe, ivfIterations := s.ivfParams()
-	hnswM, hnswEfConstruction, hnswEfSearch := s.hnswParams()
-	if data, err := s.loadIndexSnapshot(coll.ID); err == nil && len(data) > 0 {
-		snapDim, dimErr := s.loadIndexSnapshotDim(coll.ID)
-		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil &&
-			index.MatchIVFParams(idx, ivfClusters, ivfProbe, ivfIterations) &&
-			index.MatchHNSWParams(idx, hnswM, hnswEfConstruction, hnswEfSearch) {
-			ensureTrainedIndex(idx)
-			s.mu.Lock()
-			s.indexes[coll.ID] = idx
-			s.mu.Unlock()
-			return nil
-		}
-		// Stale or corrupt snapshot (dimension or IVF parameters changed):
-		// remove it so a cold load does not retry, and rebuild with a fresh index.
-		_ = s.deleteIndexSnapshot(coll.ID)
-		idx = s.newIndex()
-	}
-
-	// Rebuild from stored vectors while holding the write lock so concurrent
-	// upserts cannot slip in between reading the vectors and publishing the
-	// index. Skip vectors whose dimension does not match the collection's
-	// (e.g. leftover legacy/mixed data).
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	vectors, err := s.ReadVectors(coll.ID)
-	if err != nil {
-		return err
-	}
-	for embID, vec := range vectors {
-		if dim > 0 && len(vec) != dim {
-			continue
-		}
-		idx.Insert(vec, embID)
-	}
-	ensureTrainedIndex(idx)
-	s.indexes[coll.ID] = idx
-	return nil
+	return s.idxManager.Reload(context.Background(), collectionIndexKey(coll.ID))
 }
 
 // SaveIndex persists an in-memory index snapshot to Badger.
@@ -523,16 +443,23 @@ func (s *BadgerStore) SaveIndex(collectionName string) error {
 		return err
 	}
 
+	var data []byte
+	// Hold the read lock across capture, epoch read, and snapshot write so no
+	// vector mutation can commit between the index capture and the recorded
+	// epoch; otherwise the persisted snapshot would be born stale.
 	s.mu.RLock()
-	idx, ok := s.indexes[coll.ID]
-	if !ok {
-		s.mu.RUnlock()
-		return nil
-	}
-	data, err := idx.Marshal()
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
+
+	ok, err := s.idxManager.withReady(collectionIndexKey(coll.ID), 0, func(idx index.Index) error {
+		var marshalErr error
+		data, marshalErr = idx.Marshal()
+		return marshalErr
+	})
 	if err != nil {
 		return err
+	}
+	if !ok {
+		return nil
 	}
 
 	dim, err := s.collectionDim(coll.ID)
@@ -541,10 +468,17 @@ func (s *BadgerStore) SaveIndex(collectionName string) error {
 	}
 
 	return s.Update(func(tx KVTxn) error {
+		epoch, err := collectionIndexEpochTxn(tx, coll.ID)
+		if err != nil {
+			return err
+		}
 		if err := tx.Set([]byte(idxSnapshotPrefix+coll.ID), data); err != nil {
 			return err
 		}
-		return tx.Set(idxSnapshotDimKey(coll.ID), encodeDim(dim))
+		if err := tx.Set(idxSnapshotDimKey(coll.ID), encodeDim(dim)); err != nil {
+			return err
+		}
+		return tx.Set(idxSnapshotEpochKey(coll.ID), encodeEpoch(epoch))
 	})
 }
 
@@ -557,48 +491,21 @@ func (s *BadgerStore) RebuildVectorIndex(collectionName string) error {
 		return err
 	}
 
-	dim, err := s.collectionDim(coll.ID)
-	if err != nil {
-		return err
-	}
-
 	// Drop any persisted snapshot so a stale snapshot cannot resurrect old
 	// vectors on the next cold load.
 	if err := s.deleteIndexSnapshot(coll.ID); err != nil {
 		return err
 	}
 
-	idx := s.newIndex()
-	if idx == nil {
-		s.mu.Lock()
-		delete(s.indexes, coll.ID)
-		s.mu.Unlock()
-		return nil
-	}
-
-	// Reload all vectors while holding the write lock so concurrent upserts
-	// cannot slip in between reading the vectors and publishing the index.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.indexes, coll.ID)
-
-	vectors, err := s.ReadVectors(coll.ID)
-	if err != nil {
+	if err := s.idxManager.Reload(context.Background(), collectionIndexKey(coll.ID)); err != nil {
 		return err
 	}
 
 	indexed := 0
-	for embID, vec := range vectors {
-		if dim > 0 && len(vec) != dim {
-			continue
-		}
-		idx.Insert(vec, embID)
-		indexed++
-	}
-	ensureTrainedIndex(idx)
-
-	s.indexes[coll.ID] = idx
-
+	_, _ = s.idxManager.withReady(collectionIndexKey(coll.ID), 0, func(idx index.Index) error {
+		indexed = idx.Len()
+		return nil
+	})
 	slog.Info("vector index rebuilt",
 		"collection", collectionName,
 		"vectors", indexed,
@@ -747,7 +654,10 @@ func (s *BadgerStore) deleteIndexSnapshot(collectionID string) error {
 		if err := tx.Delete([]byte(idxSnapshotPrefix + collectionID)); err != nil {
 			return err
 		}
-		return tx.Delete(idxSnapshotDimKey(collectionID))
+		if err := tx.Delete(idxSnapshotDimKey(collectionID)); err != nil {
+			return err
+		}
+		return tx.Delete(idxSnapshotEpochKey(collectionID))
 	})
 }
 
@@ -769,14 +679,7 @@ func (s *BadgerStore) DeleteBatch(collectionID string, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Remove from in-memory index.
-	if idx, ok := s.indexes[collectionID]; ok {
-		for _, id := range ids {
-			idx.RemoveVector(id)
-		}
-	}
-
-	return s.Update(func(tx KVTxn) error {
+	err := s.Update(func(tx KVTxn) error {
 		for _, id := range ids {
 			keys := [][]byte{
 				[]byte(embPrefix + collectionID + ":" + id),
@@ -791,6 +694,16 @@ func (s *BadgerStore) DeleteBatch(collectionID string, ids []string) error {
 				return err
 			}
 		}
+		if len(ids) > 0 {
+			if err := bumpIndexEpochTxn(tx, collectionID); err != nil {
+				return err
+			}
+		}
 		return clearCollectionDimIfEmptyTxn(tx, collectionID)
 	})
+	if err != nil {
+		return err
+	}
+	s.idxManager.Remove(collectionIndexKey(collectionID), ids...)
+	return nil
 }

@@ -335,6 +335,63 @@ func TestDB_SearchMemory_SemanticSearchSurvivesReopen(t *testing.T) {
 	}
 }
 
+func TestDB_SearchMemory_FirstWriteAfterReopenKeepsOldMemories(t *testing.T) {
+	dir, err := os.MkdirTemp("", "gracedb-memory-reopen-write-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	db, err := Open(dir, WithEmbedder(topicEmbedder{}), WithIndexType("flat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID:  "mem-cat",
+		Content:   "User loves feline companions.",
+		Scope:     types.MemoryScopeUser,
+		UserID:    "user-1",
+		Namespace: "prefs",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(dir, WithEmbedder(topicEmbedder{}), WithIndexType("flat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// First write after restart must not replace the bucket index with an
+	// index containing only this new memory.
+	if _, err := db.SaveMemory(types.MemorySaveRequest{
+		MemoryID:  "mem-hike",
+		Content:   "User enjoys mountain hiking.",
+		Scope:     types.MemoryScopeUser,
+		UserID:    "user-1",
+		Namespace: "prefs",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := db.SearchMemory(types.MemorySearchRequest{
+		Query:     "cat question",
+		Scope:     types.MemoryScopeUser,
+		UserID:    "user-1",
+		Namespace: "prefs",
+		TopK:      2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Memory.ID != "mem-cat" {
+		t.Fatalf("expected old memory mem-cat after restart and first write, got %+v", resp.Results)
+	}
+}
+
 func TestDB_UpdateMemory_SemanticIndexSurvivesReopen(t *testing.T) {
 	dir, err := os.MkdirTemp("", "gracedb-memory-update-reopen-*")
 	if err != nil {

@@ -85,20 +85,8 @@ func (s *BadgerStore) UpsertBatch(collectionName string, vectors [][]float32, co
 		return nil, err
 	}
 
-	// Sync in-memory index.
-	if idx, ok := s.indexes[coll.ID]; ok {
-		vectorsToIndex := make([][]float32, 0, n)
-		idsToIndex := make([]string, 0, n)
-		for i := 0; i < n; i++ {
-			if len(vectors[i]) > 0 {
-				vectorsToIndex = append(vectorsToIndex, vectors[i])
-				idsToIndex = append(idsToIndex, embIDs[i])
-			}
-		}
-		if len(vectorsToIndex) > 0 {
-			idx.InsertBatch(vectorsToIndex, idsToIndex)
-		}
-	}
+	// Sync in-memory index if one is resident.
+	s.idxManager.UpsertBatch(collectionIndexKey(coll.ID), embIDs, vectors)
 
 	return embIDs, nil
 }
@@ -113,10 +101,8 @@ func (s *BadgerStore) writeEmbedding(emb *types.Embedding) error {
 	if err != nil {
 		return err
 	}
-	// Sync in-memory index.
-	if idx, ok := s.indexes[emb.CollectionID]; ok {
-		idx.Insert(emb.Vector, emb.ID)
-	}
+	// Sync in-memory index if one is resident.
+	s.idxManager.Upsert(collectionIndexKey(emb.CollectionID), emb.ID, emb.Vector)
 	return nil
 }
 
@@ -170,7 +156,7 @@ func writeEmbeddingTxn(tx KVTxn, emb *types.Embedding, model string) error {
 		}
 	}
 
-	return nil
+	return bumpIndexEpochTxn(tx, emb.CollectionID)
 }
 
 // vectorToBytes encodes a float32 slice: [4-byte length][float32s as little-endian].
@@ -236,12 +222,7 @@ func (s *BadgerStore) DeleteEmbedding(collectionID, embID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Remove from in-memory index first.
-	if idx, ok := s.indexes[collectionID]; ok {
-		idx.RemoveVector(embID)
-	}
-
-	return s.Update(func(tx KVTxn) error {
+	if err := s.Update(func(tx KVTxn) error {
 		// Clean FTS entries within the same transaction.
 		if err := deleteFTSEntries(tx, collectionID, embID); err != nil {
 			return err
@@ -255,8 +236,15 @@ func (s *BadgerStore) DeleteEmbedding(collectionID, embID string) error {
 		for _, k := range keys {
 			tx.Delete(k)
 		}
+		if err := bumpIndexEpochTxn(tx, collectionID); err != nil {
+			return err
+		}
 		return clearCollectionDimIfEmptyTxn(tx, collectionID)
-	})
+	}); err != nil {
+		return err
+	}
+	s.idxManager.Remove(collectionIndexKey(collectionID), embID)
+	return nil
 }
 
 // DeleteByDocID deletes all embeddings associated with a document ID, including FTS entries.
@@ -264,10 +252,10 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.Update(func(tx KVTxn) error {
+	var embIDs []string
+	if err := s.Update(func(tx KVTxn) error {
 		it := tx.NewIterator([]byte(fmt.Sprintf("%s%s:", embPrefix, collectionID)))
 		defer it.Close()
-		var embIDs []string
 		var toDelete [][]byte
 		for ; it.Valid(); it.Next() {
 			var embData *types.Embedding
@@ -296,15 +284,19 @@ func (s *BadgerStore) DeleteByDocID(collectionID, docID string) error {
 				return err
 			}
 		}
-
-		// Remove from in-memory index.
-		if idx, ok := s.indexes[collectionID]; ok {
-			for _, id := range embIDs {
-				idx.RemoveVector(id)
+		if len(embIDs) > 0 {
+			if err := bumpIndexEpochTxn(tx, collectionID); err != nil {
+				return err
 			}
 		}
 		return clearCollectionDimIfEmptyTxn(tx, collectionID)
-	})
+	}); err != nil {
+		return err
+	}
+	if len(embIDs) > 0 {
+		s.idxManager.Remove(collectionIndexKey(collectionID), embIDs...)
+	}
+	return nil
 }
 
 // ListEmbeddingIDs returns all embedding IDs for a collection.

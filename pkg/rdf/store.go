@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/dshmyz/gracedb/pkg/store"
 )
@@ -84,6 +85,7 @@ func NewLangLiteral(v, lang string) Term {
 // Store is an RDF triple store on a KVBackend.
 type Store struct {
 	kv         store.KVBackend
+	nsMu       sync.RWMutex
 	namespaces map[string]string
 }
 
@@ -91,16 +93,62 @@ type Store struct {
 func NewStore(kv store.KVBackend) *Store {
 	s := &Store{
 		kv:         kv,
-		namespaces: make(map[string]string),
+		namespaces: builtinNamespaces(),
 	}
-	// Register builtin namespaces.
-	s.namespaces["rdf"] = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-	s.namespaces["rdfs"] = "http://www.w3.org/2000/01/rdf-schema#"
-	s.namespaces["xsd"] = "http://www.w3.org/2001/XMLSchema#"
-	s.namespaces["owl"] = "http://www.w3.org/2002/07/owl#"
-	s.namespaces["schema"] = "https://schema.org/"
-	s.namespaces["foaf"] = "http://xmlns.com/foaf/0.1/"
+	// Restore user-registered namespaces persisted in the KV backend.
+	_ = s.ReloadNamespaces()
 	return s
+}
+
+func builtinNamespaces() map[string]string {
+	return map[string]string{
+		"rdf":    "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+		"rdfs":   "http://www.w3.org/2000/01/rdf-schema#",
+		"xsd":    "http://www.w3.org/2001/XMLSchema#",
+		"owl":    "http://www.w3.org/2002/07/owl#",
+		"schema": "https://schema.org/",
+		"foaf":   "http://xmlns.com/foaf/0.1/",
+	}
+}
+
+// ReloadNamespaces replaces the in-memory namespace table with the builtin
+// defaults plus the user-registered mappings currently stored in the KV
+// backend. It is safe to call concurrently with ExpandPrefix and
+// RegisterNamespace; on read error the existing table is left untouched.
+func (s *Store) ReloadNamespaces() error {
+	s.nsMu.Lock()
+	defer s.nsMu.Unlock()
+
+	namespaces := builtinNamespaces()
+	if err := s.kv.View(func(tx store.KVTxn) error {
+		it := tx.NewIterator([]byte(nsPrefix))
+		defer it.Close()
+		for ; it.Valid(); it.Next() {
+			key := it.Key()
+			prefix := string(key[len(nsPrefix):])
+			namespaces[prefix] = string(it.Value())
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.namespaces = namespaces
+	return nil
+}
+
+// tripleIndexKeys returns the secondary index keys for a triple.
+func tripleIndexKeys(t *Triple) [][]byte {
+	var keys [][]byte
+	if t.Subject.Kind == TermIRI {
+		keys = append(keys, []byte(subjIndex+t.Subject.Value+":"+t.ID))
+	}
+	if t.Predicate.Kind == TermIRI {
+		keys = append(keys, []byte(predIndex+t.Predicate.Value+":"+t.ID))
+	}
+	if t.Object.Kind == TermIRI || t.Object.Kind == TermLiteral {
+		keys = append(keys, []byte(objIndex+termKey(t.Object)+":"+t.ID))
+	}
+	return keys
 }
 
 // UpsertTriple inserts or replaces a triple.
@@ -110,25 +158,36 @@ func (s *Store) UpsertTriple(t *Triple) error {
 	}
 
 	return s.kv.Update(func(tx store.KVTxn) error {
+		key := []byte(triplePrefix + t.ID)
+		// Remove the previous version's index keys before writing the new
+		// ones so a changed subject/predicate/object cannot leave stale keys.
+		if val, err := tx.Get(key); err == nil {
+			var old Triple
+			if err := json.Unmarshal(val, &old); err != nil {
+				return err
+			}
+			for _, k := range tripleIndexKeys(&old) {
+				if err := tx.Delete(k); err != nil {
+					return err
+				}
+			}
+		} else if err != store.ErrKVNotFound {
+			return err
+		}
+
 		data, err := json.Marshal(t)
 		if err != nil {
 			return err
 		}
-
-		key := []byte(triplePrefix + t.ID)
 		if err := tx.Set(key, data); err != nil {
 			return err
 		}
 
 		// Indexes for fast lookup.
-		if t.Subject.Kind == TermIRI {
-			_ = tx.Set([]byte(subjIndex+t.Subject.Value+":"+t.ID), nil)
-		}
-		if t.Predicate.Kind == TermIRI {
-			_ = tx.Set([]byte(predIndex+t.Predicate.Value+":"+t.ID), nil)
-		}
-		if t.Object.Kind == TermIRI || t.Object.Kind == TermLiteral {
-			_ = tx.Set([]byte(objIndex+termKey(t.Object)+":"+t.ID), nil)
+		for _, k := range tripleIndexKeys(t) {
+			if err := tx.Set(k, nil); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -151,14 +210,10 @@ func (s *Store) DeleteTriple(id string) error {
 			return err
 		}
 		// Delete indexes.
-		if t.Subject.Kind == TermIRI {
-			_ = tx.Delete([]byte(subjIndex + t.Subject.Value + ":" + id))
-		}
-		if t.Predicate.Kind == TermIRI {
-			_ = tx.Delete([]byte(predIndex + t.Predicate.Value + ":" + id))
-		}
-		if t.Object.Kind == TermIRI || t.Object.Kind == TermLiteral {
-			_ = tx.Delete([]byte(objIndex + termKey(t.Object) + ":" + id))
+		for _, k := range tripleIndexKeys(&t) {
+			if err := tx.Delete(k); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -749,9 +804,19 @@ func (s *Store) SPARQLAsk(query string) (bool, error) {
 	return len(results) > 0, nil
 }
 
-// RegisterNamespace adds a prefix-to-URI mapping.
-func (s *Store) RegisterNamespace(prefix, uri string) {
+// RegisterNamespace persists a prefix-to-URI mapping and updates the in-memory
+// lookup table. Registered namespaces survive store re-creation over the same
+// KV backend.
+func (s *Store) RegisterNamespace(prefix, uri string) error {
+	s.nsMu.Lock()
+	defer s.nsMu.Unlock()
+	if err := s.kv.Update(func(tx store.KVTxn) error {
+		return tx.Set([]byte(nsPrefix+prefix), []byte(uri))
+	}); err != nil {
+		return err
+	}
 	s.namespaces[prefix] = uri
+	return nil
 }
 
 // ExpandPrefix expands a prefixed name to full IRI.
@@ -760,7 +825,10 @@ func (s *Store) ExpandPrefix(prefixed string) string {
 	if len(parts) != 2 {
 		return prefixed
 	}
-	if uri, ok := s.namespaces[parts[0]]; ok {
+	s.nsMu.RLock()
+	uri, ok := s.namespaces[parts[0]]
+	s.nsMu.RUnlock()
+	if ok {
 		return uri + parts[1]
 	}
 	return prefixed

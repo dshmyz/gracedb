@@ -24,6 +24,19 @@ type GraphStore struct {
 	mu sync.RWMutex
 }
 
+// edgeIndexKeys returns the secondary index keys for an edge's current
+// endpoints and type.
+func edgeIndexKeys(edge *GraphEdge) [][]byte {
+	keys := [][]byte{
+		[]byte(fmt.Sprintf("%s%s:%s:%s", edgeFromPrefix, edge.FromNodeID, edge.Type, edge.ID)),
+		[]byte(fmt.Sprintf("%s%s:%s:%s", edgeToPrefix, edge.ToNodeID, edge.Type, edge.ID)),
+	}
+	if edge.Type != "" {
+		keys = append(keys, []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, edge.Type, edge.ID)))
+	}
+	return keys
+}
+
 // NewGraphStore creates a new graph store over a KVBackend.
 func NewGraphStore(kv store.KVBackend) *GraphStore {
 	return &GraphStore{kv: kv}
@@ -42,6 +55,18 @@ func (g *GraphStore) UpsertNode(node *GraphNode) error {
 	defer g.mu.Unlock()
 
 	return g.kv.Update(func(tx store.KVTxn) error {
+		// Remove the type index of the previous version so a type change or
+		// clear cannot leave an orphaned entry behind.
+		if val, err := tx.Get([]byte(nodePrefix + node.ID)); err == nil {
+			if old, uerr := UnmarshalNode(val); uerr == nil && old.Type != "" {
+				if err := tx.Delete([]byte(fmt.Sprintf("%s%s:%s", nodeTypePrefix, old.Type, node.ID))); err != nil {
+					return err
+				}
+			}
+		} else if err != store.ErrKVNotFound {
+			return err
+		}
+
 		data, err := node.Marshal()
 		if err != nil {
 			return err
@@ -54,7 +79,9 @@ func (g *GraphStore) UpsertNode(node *GraphNode) error {
 		// Index by type.
 		if node.Type != "" {
 			typeKey := []byte(fmt.Sprintf("%s%s:%s", nodeTypePrefix, node.Type, node.ID))
-			_ = tx.Set(typeKey, nil)
+			if err := tx.Set(typeKey, nil); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -80,7 +107,16 @@ func (g *GraphStore) DeleteNode(id string) error {
 	defer g.mu.Unlock()
 
 	return g.kv.Update(func(tx store.KVTxn) error {
-		// Delete node.
+		// Delete node and its type index entry.
+		if val, err := tx.Get([]byte(nodePrefix + id)); err == nil {
+			if node, uerr := UnmarshalNode(val); uerr == nil && node.Type != "" {
+				if err := tx.Delete([]byte(fmt.Sprintf("%s%s:%s", nodeTypePrefix, node.Type, id))); err != nil {
+					return err
+				}
+			}
+		} else if err != store.ErrKVNotFound {
+			return err
+		}
 		if err := tx.Delete([]byte(nodePrefix + id)); err != nil {
 			return err
 		}
@@ -153,6 +189,22 @@ func (g *GraphStore) UpsertEdge(edge *GraphEdge) error {
 	defer g.mu.Unlock()
 
 	return g.kv.Update(func(tx store.KVTxn) error {
+		// Remove the previous version's index keys before writing the current
+		// ones; otherwise endpoint/type changes leave stale entries.
+		if val, err := tx.Get([]byte(edgePrefix + edge.ID)); err == nil {
+			old, uerr := UnmarshalEdge(val)
+			if uerr != nil {
+				return uerr
+			}
+			for _, k := range edgeIndexKeys(old) {
+				if err := tx.Delete(k); err != nil {
+					return err
+				}
+			}
+		} else if err != store.ErrKVNotFound {
+			return err
+		}
+
 		data, err := edge.Marshal()
 		if err != nil {
 			return err
@@ -175,7 +227,9 @@ func (g *GraphStore) UpsertEdge(edge *GraphEdge) error {
 		// Type index.
 		if edge.Type != "" {
 			typeKey := []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, edge.Type, edge.ID))
-			_ = tx.Set(typeKey, []byte(edge.ID))
+			if err := tx.Set(typeKey, []byte(edge.ID)); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -210,14 +264,7 @@ func (g *GraphStore) DeleteEdge(id string) error {
 		}
 
 		// Delete main entry and indexes.
-		keys := [][]byte{
-			[]byte(edgePrefix + id),
-			[]byte(fmt.Sprintf("%s%s:%s:%s", edgeFromPrefix, edge.FromNodeID, edge.Type, id)),
-			[]byte(fmt.Sprintf("%s%s:%s:%s", edgeToPrefix, edge.ToNodeID, edge.Type, id)),
-		}
-		if edge.Type != "" {
-			keys = append(keys, []byte(fmt.Sprintf("%s%s:%s", edgeTypePrefix, edge.Type, id)))
-		}
+		keys := append([][]byte{[]byte(edgePrefix + id)}, edgeIndexKeys(edge)...)
 		for _, k := range keys {
 			if err := tx.Delete(k); err != nil {
 				return err
@@ -279,6 +326,14 @@ func (g *GraphStore) GetNeighbors(nodeID string, opts NeighborOptions) ([]*Graph
 	for _, h := range hits {
 		edge, err := g.GetEdge(h.id)
 		if err != nil {
+			continue
+		}
+		// Ignore stale secondary-index hits (e.g. left by older versions) whose
+		// edge no longer actually touches the queried node.
+		if h.outgoing && edge.FromNodeID != nodeID {
+			continue
+		}
+		if !h.outgoing && edge.ToNodeID != nodeID {
 			continue
 		}
 		edges = append(edges, edge)

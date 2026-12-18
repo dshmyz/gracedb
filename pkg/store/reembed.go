@@ -259,8 +259,6 @@ func (s *BadgerStore) readMemoryContents(bucketID string) (map[string]string, er
 
 func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[string][]float32, dim int, model string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	err := s.Update(func(tx KVTxn) error {
 		for id, vec := range vectors {
 			key := []byte(fmt.Sprintf("%s%s:%s", embVecPrefix, collectionID, id))
@@ -277,18 +275,28 @@ func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[
 		if err := tx.Delete([]byte(idxSnapshotPrefix + collectionID)); err != nil {
 			return err
 		}
-		return tx.Delete(idxSnapshotDimKey(collectionID))
+		if err := tx.Delete(idxSnapshotDimKey(collectionID)); err != nil {
+			return err
+		}
+		if err := tx.Delete(idxSnapshotEpochKey(collectionID)); err != nil {
+			return err
+		}
+		return bumpIndexEpochTxn(tx, collectionID)
 	})
+	// Invalidate before releasing s.mu so a concurrent SaveIndex cannot capture
+	// the old index with the post-migration epoch.
+	if err == nil {
+		s.idxManager.Invalidate(collectionIndexKey(collectionID))
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return s.rebuildCollectionIndexLocked(collectionID, dim)
+	return s.idxManager.Ensure(context.Background(), collectionIndexKey(collectionID))
 }
 
 func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][]float32, dim int, model string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	err := s.Update(func(tx KVTxn) error {
 		for id, vec := range vectors {
 			key := []byte(fmt.Sprintf("%s%s:%s", memVecPrefix, bucketID, id))
@@ -301,60 +309,12 @@ func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][
 		}
 		return setModelTxn(tx, memoryModelKey(bucketID), model)
 	})
+	if err == nil {
+		s.idxManager.Invalidate(memoryIndexKey(bucketID))
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return s.rebuildMemoryIndexLocked(bucketID, dim)
-}
-
-// rebuildCollectionIndexLocked rebuilds the in-memory index from stored vectors
-// matching dim, skipping any left over from a previous dimension. The caller
-// must hold s.mu.
-func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string, dim int) error {
-	delete(s.indexes, collectionID)
-	idx := s.newIndex()
-	if idx == nil {
-		return nil
-	}
-	vectors, err := s.ReadVectors(collectionID)
-	if err != nil {
-		return err
-	}
-	for embID, vec := range vectors {
-		if dim > 0 && len(vec) != dim {
-			continue
-		}
-		idx.Insert(vec, embID)
-	}
-	ensureTrainedIndex(idx)
-	s.indexes[collectionID] = idx
-	return nil
-}
-
-// rebuildMemoryIndexLocked rebuilds the in-memory bucket index from stored
-// vectors matching dim. The caller must hold s.mu.
-func (s *BadgerStore) rebuildMemoryIndexLocked(bucketID string, dim int) error {
-	delete(s.memoryIndexes, bucketID)
-	idx := s.newIndex()
-	if idx == nil {
-		return nil
-	}
-	vectors, err := s.readMemoryVectors(context.Background(), bucketID)
-	if err != nil {
-		return err
-	}
-	indexed := 0
-	for id, vec := range vectors {
-		if dim > 0 && len(vec) != dim {
-			continue
-		}
-		idx.Insert(vec, id)
-		indexed++
-	}
-	if indexed == 0 {
-		return nil
-	}
-	ensureTrainedIndex(idx)
-	s.memoryIndexes[bucketID] = idx
-	return nil
+	return s.idxManager.Ensure(context.Background(), memoryIndexKey(bucketID))
 }

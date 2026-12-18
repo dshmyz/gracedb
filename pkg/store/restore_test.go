@@ -44,9 +44,7 @@ func TestRestore_InvalidatesInMemoryIndexesAndSnapshots(t *testing.T) {
 		t.Fatalf("restore: %v", err)
 	}
 
-	dst.mu.RLock()
-	indexCount := len(dst.indexes)
-	dst.mu.RUnlock()
+	indexCount := dst.idxManager.Count()
 	if indexCount != 0 {
 		t.Fatalf("expected in-memory indexes to be cleared after restore, got %d", indexCount)
 	}

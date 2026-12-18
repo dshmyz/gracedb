@@ -70,17 +70,33 @@ func checkDimMatch(recorded, got int) error {
 	return nil
 }
 
-// inferVectorDimTxn returns the dimension of the first stored vector under
-// prefix (e.g. "emb:vec:<collectionID>:"), or 0 when none exists. It lets
+// storedVectorLen returns the vector length encoded in a stored vector value.
+// Malformed values, including legacy zero-length vectors left by older update
+// paths, report 0 so they are treated as absent.
+func storedVectorLen(data []byte) int {
+	if len(data) < 4 {
+		return 0
+	}
+	n := int(binary.LittleEndian.Uint32(data[:4]))
+	if n <= 0 || len(data) < 4+n*4 {
+		return 0
+	}
+	return n
+}
+
+// inferVectorDimTxn returns the dimension of the first stored non-empty vector
+// under prefix (e.g. "emb:vec:<collectionID>:"), or 0 when none exists. It lets
 // databases written before dimension tracking existed detect mismatches from
 // their stored vectors instead of silently mixing dimensions.
 func inferVectorDimTxn(tx KVTxn, prefix []byte) (int, error) {
 	it := tx.NewIterator(prefix)
 	defer it.Close()
-	if !it.Valid() {
-		return 0, nil
+	for ; it.Valid(); it.Next() {
+		if n := storedVectorLen(it.Value()); n > 0 {
+			return n, nil
+		}
 	}
-	return len(bytesToVector(it.Value())), nil
+	return 0, nil
 }
 
 // collectionDim returns the recorded dimension for a collection, falling back
@@ -105,6 +121,28 @@ func (s *BadgerStore) collectionDim(collectionID string) (int, error) {
 	return dim, err
 }
 
+// memoryBucketDim returns the recorded dimension for a memory bucket, falling
+// back to the dimension of its first stored vector, or 0 when the bucket holds
+// no vectors.
+func (s *BadgerStore) memoryBucketDim(bucketID string) (int, error) {
+	var dim int
+	err := s.View(func(tx KVTxn) error {
+		recorded, err := getDimTxn(tx, memoryDimKey(bucketID))
+		if err != nil {
+			return err
+		}
+		if recorded == 0 {
+			recorded, err = inferVectorDimTxn(tx, []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID)))
+			if err != nil {
+				return err
+			}
+		}
+		dim = recorded
+		return nil
+	})
+	return dim, err
+}
+
 // getModelTxn returns the recorded model identifier for key, or "" when none
 // is recorded.
 func getModelTxn(tx KVTxn, key []byte) (string, error) {
@@ -118,11 +156,18 @@ func getModelTxn(tx KVTxn, key []byte) (string, error) {
 	return string(val), nil
 }
 
-// hasVectorsTxn reports whether any vector exists under prefix.
+// hasVectorsTxn reports whether any non-empty vector exists under prefix.
+// Zero-length legacy vector values are ignored so they cannot make an empty
+// vector space look populated.
 func hasVectorsTxn(tx KVTxn, prefix []byte) bool {
 	it := tx.NewIterator(prefix)
 	defer it.Close()
-	return it.Valid()
+	for ; it.Valid(); it.Next() {
+		if storedVectorLen(it.Value()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func modelMismatch(recorded, got string) error {
@@ -294,6 +339,21 @@ func clearMemoryDimIfEmptyTxn(tx KVTxn, bucketID string) error {
 	if it.Valid() {
 		return nil
 	}
+	return clearMemoryVectorSpaceTxn(tx, bucketID)
+}
+
+// clearMemoryDimIfNoVectorsTxn removes the memory bucket's dimension and model
+// records once no non-empty vectors remain, even if vectorless memories are
+// still stored in the bucket.
+func clearMemoryDimIfNoVectorsTxn(tx KVTxn, bucketID string) error {
+	prefix := []byte(fmt.Sprintf("%s%s:", memVecPrefix, bucketID))
+	if hasVectorsTxn(tx, prefix) {
+		return nil
+	}
+	return clearMemoryVectorSpaceTxn(tx, bucketID)
+}
+
+func clearMemoryVectorSpaceTxn(tx KVTxn, bucketID string) error {
 	if err := tx.Delete(memoryDimKey(bucketID)); err != nil {
 		return err
 	}

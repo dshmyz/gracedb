@@ -43,9 +43,7 @@ func TestLazyLoadIndex_RecoversFromSnapshot(t *testing.T) {
 	if err := s.SaveIndex("test"); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
+	s.idxManager.Invalidate(collectionIndexKey(coll.ID))
 
 	results, err := s.Search("test", []float32{1, 0, 0}, types.SearchOptions{
 		TopK:            1,
@@ -103,10 +101,8 @@ func TestLazyLoadIndex_RecoversFromCorruptSnapshot(t *testing.T) {
 // in-memory index — the proof that lazy recovery (not flat scan) ran.
 func assertIndexResident(s *BadgerStore, collectionID string, t *testing.T) {
 	t.Helper()
-	s.mu.RLock()
-	idx, ok := s.indexes[collectionID]
-	s.mu.RUnlock()
-	if !ok || idx.Len() == 0 {
+	idx := s.idxManager.Ready(collectionIndexKey(collectionID))
+	if idx == nil || idx.Len() == 0 {
 		t.Fatal("expected in-memory index to be populated after lazy recovery")
 	}
 }
