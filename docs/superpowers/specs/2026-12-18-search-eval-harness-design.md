@@ -29,7 +29,7 @@
 
 所有辅助函数仅测试期可见，放在 `package store` 下：
 
-- `newEvalDataset(seed int64, n, dim int)`: 使用 `math/rand` 指定种子生成 `n` 条确定性单位向量（可选用高斯或均匀分布后归一化，确保无零向量、无重复向量）。返回按固定顺序排列的 `[]evalVector{ID, Vector}`，ID 形如 `eval-0000`……`eval-NNNN`，与写入顺序无关，方便往返比较。
+- `newEvalDataset(seed int64, n, dim int)`: 使用 `math/rand` 指定种子生成 `n` 条确定性单位向量（可选用高斯或均匀分布后归一化，确保无零向量、无重复向量）。返回按固定顺序排列的 `[]evalVector{LogicalID, Vector}`，`LogicalID` 形如 `eval-0000`……`eval-NNNN`。写入 store 后记录 `LogicalID → store 返回的 embedding ID` 的映射；ground truth 与结果比较统一使用 embedding ID（失败输出同时打印 LogicalID 便于排查），因此跨运行的相对结果完全可复现。
 - `newEvalQueries(seed int64, queries, dim int)`: 使用另一个固定种子生成查询向量，同样归一化。
 - `bruteForceTopK(vectors, query, k)`: 直接调用与生产一致的余弦相似度计算（`CosineSimilarity` 或测试内等价实现，需与生产计算一致），返回精确 Top-K 的 ID 列表（分数降序，分数相同按 ID 升序打破平局，保证确定性）。
 - `recallAtK(gotIDs, truthIDs []string, k int) float64`: 交集大小除以 `k`（若 ground truth 少于 k，则除以实际 ground truth 长度）。
