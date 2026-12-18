@@ -829,6 +829,9 @@ func (s *BadgerStore) searchMemoryVectors(ctx context.Context, bucketID string, 
 	}
 	pairs := make([]pair, 0, len(vectors))
 	for memoryID, vector := range vectors {
+		if len(vector) != len(query) {
+			continue
+		}
 		score := CosineSimilarity(query, vector)
 		if score > 0 {
 			pairs = append(pairs, pair{embID: memoryID, score: score})

@@ -363,6 +363,79 @@ func TestReembedCollection(t *testing.T) {
 	}
 }
 
+func TestReembedCollection_SkippedOldVectorsExcludedFromSearch(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.CreateCollection("c"); err != nil {
+		t.Fatal(err)
+	}
+	// Vector-only record without content: cannot be re-embedded.
+	oldID, err := s.Upsert("c", "d1", []float32{1, 0, 0}, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := s.Upsert("c", "d2", []float32{0, 1, 0}, "keep me", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll, _ := s.GetCollection("c")
+	if err := s.LoadIndex("c"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := s.ReembedCollection("c", fixedDimEmbedBatch(4))
+	if err != nil {
+		t.Fatalf("reembed: %v", err)
+	}
+	if res.Total != 2 || res.Migrated != 1 || res.Skipped != 1 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	assertOnlyMigrated := func(stage string) {
+		t.Helper()
+		results, err := s.Search("c", []float32{1, 1, 1, 1}, types.SearchOptions{
+			TopK:            5,
+			UseVectorSearch: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: search: %v", stage, err)
+		}
+		if len(results) != 1 {
+			t.Fatalf("%s: expected only the migrated vector, got %+v", stage, results)
+		}
+		if results[0].ID != newID {
+			t.Fatalf("%s: expected %s, got %s", stage, newID, results[0].ID)
+		}
+		if results[0].Score <= 0 {
+			t.Fatalf("%s: expected positive score, got %.4f", stage, results[0].Score)
+		}
+	}
+	assertOnlyMigrated("after reembed")
+
+	// A forced index rebuild must not resurrect the skipped old-dimension vector.
+	if err := s.RebuildVectorIndex("c"); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyMigrated("after rebuild")
+
+	// Nor must a cold LoadIndex rebuild.
+	s.mu.Lock()
+	delete(s.indexes, coll.ID)
+	s.mu.Unlock()
+	if err := s.LoadIndex("c"); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyMigrated("after cold load")
+
+	// The skipped record itself is still preserved for inspection.
+	old, err := s.GetEmbedding(coll.ID, oldID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old.Vector) != 3 {
+		t.Fatalf("expected skipped vector to be preserved at 3 dims, got %d", len(old.Vector))
+	}
+}
+
 func TestReembedCollection_OnlyVectorRecordsKeepsDimension(t *testing.T) {
 	s := newTestStore(t)
 	if _, err := s.CreateCollection("c"); err != nil {

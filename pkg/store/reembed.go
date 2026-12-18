@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 
 	"github.com/dshmyz/gracedb/pkg/types"
@@ -45,6 +46,10 @@ func (s *BadgerStore) ReembedCollection(collectionName string, embedBatch func(c
 	sort.Slice(items, func(i, j int) bool { return items[i].id < items[j].id })
 
 	result := &types.ReembedResult{Total: len(ids), Skipped: len(ids) - len(items)}
+	if result.Skipped > 0 {
+		slog.Warn("reembed skipped embeddings without content; their old-dimension vectors are excluded from the vector index",
+			"collection", collectionName, "skipped", result.Skipped)
+	}
 	if len(items) == 0 {
 		return result, nil
 	}
@@ -101,6 +106,10 @@ func (s *BadgerStore) ReembedMemoryBucket(bucketID string, embedBatch func(conte
 	sort.Slice(items, func(i, j int) bool { return items[i].id < items[j].id })
 
 	result := &types.ReembedResult{Total: len(ids), Skipped: len(ids) - len(items)}
+	if result.Skipped > 0 {
+		slog.Warn("reembed skipped memories without content; their old-dimension vectors are excluded from the vector index",
+			"bucket", bucketID, "skipped", result.Skipped)
+	}
 	if len(items) == 0 {
 		return result, nil
 	}
@@ -202,12 +211,15 @@ func (s *BadgerStore) replaceCollectionVectors(collectionID string, vectors map[
 		if err := setDimTxn(tx, embeddingDimKey(collectionID), dim); err != nil {
 			return err
 		}
-		return tx.Delete([]byte(idxSnapshotPrefix + collectionID))
+		if err := tx.Delete([]byte(idxSnapshotPrefix + collectionID)); err != nil {
+			return err
+		}
+		return tx.Delete(idxSnapshotDimKey(collectionID))
 	})
 	if err != nil {
 		return err
 	}
-	return s.rebuildCollectionIndexLocked(collectionID)
+	return s.rebuildCollectionIndexLocked(collectionID, dim)
 }
 
 func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][]float32, dim int) error {
@@ -226,12 +238,13 @@ func (s *BadgerStore) replaceMemoryVectors(bucketID string, vectors map[string][
 	if err != nil {
 		return err
 	}
-	return s.rebuildMemoryIndexLocked(bucketID)
+	return s.rebuildMemoryIndexLocked(bucketID, dim)
 }
 
-// rebuildCollectionIndexLocked rebuilds the in-memory index from stored vectors.
-// The caller must hold s.mu.
-func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string) error {
+// rebuildCollectionIndexLocked rebuilds the in-memory index from stored vectors
+// matching dim, skipping any left over from a previous dimension. The caller
+// must hold s.mu.
+func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string, dim int) error {
 	delete(s.indexes, collectionID)
 	idx := s.newIndex()
 	if idx == nil {
@@ -242,6 +255,9 @@ func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string) error {
 		return err
 	}
 	for embID, vec := range vectors {
+		if dim > 0 && len(vec) != dim {
+			continue
+		}
 		idx.Insert(vec, embID)
 	}
 	s.indexes[collectionID] = idx
@@ -249,8 +265,8 @@ func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string) error {
 }
 
 // rebuildMemoryIndexLocked rebuilds the in-memory bucket index from stored
-// vectors. The caller must hold s.mu.
-func (s *BadgerStore) rebuildMemoryIndexLocked(bucketID string) error {
+// vectors matching dim. The caller must hold s.mu.
+func (s *BadgerStore) rebuildMemoryIndexLocked(bucketID string, dim int) error {
 	delete(s.memoryIndexes, bucketID)
 	idx := s.newIndex()
 	if idx == nil {
@@ -260,11 +276,16 @@ func (s *BadgerStore) rebuildMemoryIndexLocked(bucketID string) error {
 	if err != nil {
 		return err
 	}
-	if len(vectors) == 0 {
-		return nil
-	}
+	indexed := 0
 	for id, vec := range vectors {
+		if dim > 0 && len(vec) != dim {
+			continue
+		}
 		idx.Insert(vec, id)
+		indexed++
+	}
+	if indexed == 0 {
+		return nil
 	}
 	s.memoryIndexes[bucketID] = idx
 	return nil

@@ -102,6 +102,49 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 	return results, nil
 }
 
+// searchLoadedIndex runs a query against an already-loaded in-memory index
+// while holding the store's read lock. The bool result is false when no usable
+// index is resident, so the caller can fall back to lazy recovery or a scan.
+func (s *BadgerStore) searchLoadedIndex(collectionID string, query []float32, topK int, hasFilter bool) ([]index.SearchResult, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx, ok := s.indexes[collectionID]
+	if !ok || idx.Len() == 0 {
+		return nil, false, nil
+	}
+	// When metadata/doc/ACL filters are active, request the full candidate
+	// set so filtering does not drop valid matches that fall outside TopK
+	// (filtering must happen before truncation to preserve recall).
+	fetchK := topK
+	if hasFilter {
+		fetchK = idx.Len()
+	}
+	results, err := idx.Search(query, fetchK)
+	if err != nil {
+		return nil, true, err
+	}
+	return results, true, nil
+}
+
+// indexResultsToEmbeddings applies the score threshold and metadata/doc/ACL
+// filters to raw index results, mirroring the flat-scan filter semantics.
+func (s *BadgerStore) indexResultsToEmbeddings(collectionID string, results []index.SearchResult, opts types.SearchOptions, limit int) ([]types.ScoredEmbedding, error) {
+	if len(results) == 0 {
+		return nil, nil
+	}
+	pairs := make([]pair, 0, len(results))
+	for _, r := range results {
+		if r.Score < opts.Threshold {
+			continue
+		}
+		pairs = append(pairs, pair{r.ID, r.Score})
+	}
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	return s.filterAndLimit(collectionID, pairs, opts, limit)
+}
+
 // vectorSearch performs vector similarity search using in-memory index or flat scan.
 // Respects ctx cancellation during flat scan iteration.
 func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, query []float32, opts types.SearchOptions) ([]types.ScoredEmbedding, error) {
@@ -111,27 +154,10 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 	limit := opts.TopK
 
 	// Try in-memory index first.
-	if idx, ok := s.indexes[collectionID]; ok && idx.Len() > 0 {
-		// When metadata/doc/ACL filters are active, request the full candidate
-		// set so filtering does not drop valid matches that fall outside TopK
-		// (filtering must happen before truncation to preserve recall).
-		fetchK := opts.TopK
-		if hasFilter {
-			fetchK = idx.Len()
-		}
-		searchResults, err := idx.Search(query, fetchK)
-		if err != nil {
-			return nil, err
-		}
-		if len(searchResults) == 0 {
-			return nil, nil
-		}
-		// Load metadata for candidates.
-		pairs := make([]pair, 0, len(searchResults))
-		for _, r := range searchResults {
-			pairs = append(pairs, pair{r.ID, r.Score})
-		}
-		return s.filterAndLimit(collectionID, pairs, opts, limit)
+	if results, used, err := s.searchLoadedIndex(collectionID, query, opts.TopK, hasFilter); err != nil {
+		return nil, err
+	} else if used {
+		return s.indexResultsToEmbeddings(collectionID, results, opts, limit)
 	}
 
 	// Lazy index recovery: if no usable in-memory index is present (e.g. the
@@ -140,23 +166,10 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 	// a full scan. This removes the performance trap of accidentally searching
 	// a cold collection. The index is kept in memory for subsequent searches.
 	if s.maybeLoadIndex(collectionID) {
-		if idx, ok := s.indexes[collectionID]; ok && idx.Len() > 0 {
-			fetchK := opts.TopK
-			if hasFilter {
-				fetchK = idx.Len()
-			}
-			searchResults, err := idx.Search(query, fetchK)
-			if err != nil {
-				return nil, err
-			}
-			if len(searchResults) == 0 {
-				return nil, nil
-			}
-			pairs := make([]pair, 0, len(searchResults))
-			for _, r := range searchResults {
-				pairs = append(pairs, pair{r.ID, r.Score})
-			}
-			return s.filterAndLimit(collectionID, pairs, opts, limit)
+		if results, used, err := s.searchLoadedIndex(collectionID, query, opts.TopK, hasFilter); err != nil {
+			return nil, err
+		} else if used {
+			return s.indexResultsToEmbeddings(collectionID, results, opts, limit)
 		}
 	}
 
@@ -176,6 +189,11 @@ func (s *BadgerStore) vectorSearch(ctx context.Context, collectionID string, que
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+		}
+		// Skip vectors whose dimension does not match the query (e.g. leftover
+		// legacy data), so they cannot score 0 and pollute results.
+		if len(vec) != len(query) {
+			continue
 		}
 
 		score := CosineSimilarity(query, vec)
@@ -433,27 +451,43 @@ func (s *BadgerStore) LoadIndex(collectionName string) error {
 		return nil
 	}
 
-	// Try loading snapshot from Badger.
+	dim, err := s.collectionDim(coll.ID)
+	if err != nil {
+		return err
+	}
+
+	// Try loading snapshot from Badger, but only when its recorded dimension
+	// matches the collection's current dimension. Snapshots without dimension
+	// metadata (written by older versions) are treated as untrusted.
 	if data, err := s.loadIndexSnapshot(coll.ID); err == nil && len(data) > 0 {
-		if err := idx.Unmarshal(data); err == nil {
+		snapDim, dimErr := s.loadIndexSnapshotDim(coll.ID)
+		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil {
 			s.mu.Lock()
 			s.indexes[coll.ID] = idx
 			s.mu.Unlock()
 			return nil
 		}
+		// Stale or corrupt snapshot: remove it so a cold load does not retry.
+		_ = s.deleteIndexSnapshot(coll.ID)
 	}
 
-	// Rebuild from stored vectors.
+	// Rebuild from stored vectors while holding the write lock so concurrent
+	// upserts cannot slip in between reading the vectors and publishing the
+	// index. Skip vectors whose dimension does not match the collection's
+	// (e.g. leftover legacy/mixed data).
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	vectors, err := s.ReadVectors(coll.ID)
 	if err != nil {
 		return err
 	}
 	for embID, vec := range vectors {
+		if dim > 0 && len(vec) != dim {
+			continue
+		}
 		idx.Insert(vec, embID)
 	}
-	s.mu.Lock()
 	s.indexes[coll.ID] = idx
-	s.mu.Unlock()
 	return nil
 }
 
@@ -464,19 +498,28 @@ func (s *BadgerStore) SaveIndex(collectionName string) error {
 		return err
 	}
 
+	s.mu.RLock()
 	idx, ok := s.indexes[coll.ID]
 	if !ok {
+		s.mu.RUnlock()
 		return nil
 	}
-
 	data, err := idx.Marshal()
+	s.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+
+	dim, err := s.collectionDim(coll.ID)
 	if err != nil {
 		return err
 	}
 
 	return s.Update(func(tx KVTxn) error {
-		key := []byte("idx:snapshot:" + coll.ID)
-		return tx.Set(key, data)
+		if err := tx.Set([]byte(idxSnapshotPrefix+coll.ID), data); err != nil {
+			return err
+		}
+		return tx.Set(idxSnapshotDimKey(coll.ID), encodeDim(dim))
 	})
 }
 
@@ -489,42 +532,50 @@ func (s *BadgerStore) RebuildVectorIndex(collectionName string) error {
 		return err
 	}
 
-	// Remove existing index.
-	s.mu.Lock()
-	delete(s.indexes, coll.ID)
-	s.mu.Unlock()
-
-	// Drop any persisted snapshot so a stale snapshot cannot resurrect old
-	// vectors on the next cold load.
-	if err := s.Update(func(tx KVTxn) error {
-		return tx.Delete([]byte(idxSnapshotPrefix + coll.ID))
-	}); err != nil {
+	dim, err := s.collectionDim(coll.ID)
+	if err != nil {
 		return err
 	}
 
-	// Create fresh index.
+	// Drop any persisted snapshot so a stale snapshot cannot resurrect old
+	// vectors on the next cold load.
+	if err := s.deleteIndexSnapshot(coll.ID); err != nil {
+		return err
+	}
+
 	idx := s.newIndex()
 	if idx == nil {
+		s.mu.Lock()
+		delete(s.indexes, coll.ID)
+		s.mu.Unlock()
 		return nil
 	}
 
-	// Reload all vectors.
+	// Reload all vectors while holding the write lock so concurrent upserts
+	// cannot slip in between reading the vectors and publishing the index.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.indexes, coll.ID)
+
 	vectors, err := s.ReadVectors(coll.ID)
 	if err != nil {
 		return err
 	}
 
+	indexed := 0
 	for embID, vec := range vectors {
+		if dim > 0 && len(vec) != dim {
+			continue
+		}
 		idx.Insert(vec, embID)
+		indexed++
 	}
 
-	s.mu.Lock()
 	s.indexes[coll.ID] = idx
-	s.mu.Unlock()
 
 	slog.Info("vector index rebuilt",
 		"collection", collectionName,
-		"vectors", len(vectors),
+		"vectors", indexed,
 	)
 	return nil
 }
@@ -559,6 +610,37 @@ func (s *BadgerStore) makeIndex(idxType string) index.Index {
 }
 
 const idxSnapshotPrefix = "idx:snapshot:"
+
+// idxSnapshotDimPrefix stores the vector dimension alongside an index snapshot
+// so stale snapshots (e.g. from a previous model dimension) can be detected and
+// discarded on load.
+const idxSnapshotDimPrefix = "idx:snapshot:dim:"
+
+func idxSnapshotDimKey(collectionID string) []byte {
+	return []byte(idxSnapshotDimPrefix + collectionID)
+}
+
+func (s *BadgerStore) loadIndexSnapshotDim(collectionID string) (int, error) {
+	var dim int
+	err := s.View(func(tx KVTxn) error {
+		val, err := tx.Get(idxSnapshotDimKey(collectionID))
+		if err != nil {
+			return err
+		}
+		dim = decodeDim(val)
+		return nil
+	})
+	return dim, err
+}
+
+func (s *BadgerStore) deleteIndexSnapshot(collectionID string) error {
+	return s.Update(func(tx KVTxn) error {
+		if err := tx.Delete([]byte(idxSnapshotPrefix + collectionID)); err != nil {
+			return err
+		}
+		return tx.Delete(idxSnapshotDimKey(collectionID))
+	})
+}
 
 func (s *BadgerStore) loadIndexSnapshot(collectionID string) ([]byte, error) {
 	var data []byte

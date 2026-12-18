@@ -69,6 +69,28 @@ func inferVectorDimTxn(tx KVTxn, prefix []byte) (int, error) {
 	return len(bytesToVector(it.Value())), nil
 }
 
+// collectionDim returns the recorded dimension for a collection, falling back
+// to the dimension of its first stored vector, or 0 when the collection holds
+// no vectors.
+func (s *BadgerStore) collectionDim(collectionID string) (int, error) {
+	var dim int
+	err := s.View(func(tx KVTxn) error {
+		recorded, err := getDimTxn(tx, embeddingDimKey(collectionID))
+		if err != nil {
+			return err
+		}
+		if recorded == 0 {
+			recorded, err = inferVectorDimTxn(tx, []byte(fmt.Sprintf("%s%s:", embVecPrefix, collectionID)))
+			if err != nil {
+				return err
+			}
+		}
+		dim = recorded
+		return nil
+	})
+	return dim, err
+}
+
 // checkDimTxn validates dim against the dimension recorded at key, recording it
 // on first use. When no dimension is recorded yet but vectors already exist
 // under inferPrefix, the dimension is inferred from them (covering data written
