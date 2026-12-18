@@ -131,6 +131,7 @@ type Config struct {
 	IndexType        string   // "hnsw" (default) / "ivf" / "flat" / "lsh"
 	IndexTypes       []string // multi-index: use >1 types for hybrid search
 	HNSWConfig       *HNSWConfig
+	IVFConfig        *IVFConfig
 	Logger           func(msg string, args ...any)
 	AutoSave         bool
 	ValueLogFileSize int64
@@ -173,6 +174,18 @@ type HNSWConfig struct {
 	EfSearch       int
 }
 
+// IVFConfig holds IVF index parameters. NClusters is the number of clusters
+// (must be >= 1); NProbe is the number of nearest clusters searched per query
+// (1 <= NProbe <= NClusters). Higher NProbe improves recall at the cost of
+// scanning more vectors.
+type IVFConfig struct {
+	NClusters int
+	NProbe    int
+	// Iterations is the maximum number of k-means refinement iterations during
+	// IVF training. Values <= 0 use the default of 10.
+	Iterations int
+}
+
 // DefaultConfig returns a config with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
@@ -184,6 +197,11 @@ func DefaultConfig() *Config {
 			M:              16,
 			EfConstruction: 64,
 			EfSearch:       50,
+		},
+		IVFConfig: &IVFConfig{
+			NClusters:  10,
+			NProbe:     3,
+			Iterations: 10,
 		},
 		AutoSave:           true,
 		TTLInterval:        5 * time.Minute,

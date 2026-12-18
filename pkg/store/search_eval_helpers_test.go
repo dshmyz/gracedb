@@ -6,7 +6,6 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/dshmyz/gracedb/pkg/index"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -245,23 +244,11 @@ func seedEvalCollection(t *testing.T, s *BadgerStore, name string, dataset []eva
 	return embIDs, rev
 }
 
-// loadEvalIndex loads the in-memory index and trains IVF when the configured
-// index is an IVFIndex (IVF search requires trained centroids).
+// loadEvalIndex loads the in-memory index for a collection. Trainable indexes
+// (IVF) are trained automatically by LoadIndex.
 func loadEvalIndex(t *testing.T, s *BadgerStore, name string) {
 	t.Helper()
 	if err := s.LoadIndex(name); err != nil {
 		t.Fatalf("load index %s: %v", name, err)
-	}
-	coll, err := s.GetCollection(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.RLock()
-	idx := s.indexes[coll.ID]
-	s.mu.RUnlock()
-	if ivf, ok := idx.(*index.IVFIndex); ok {
-		if err := ivf.Train(); err != nil {
-			t.Fatalf("train ivf: %v", err)
-		}
 	}
 }

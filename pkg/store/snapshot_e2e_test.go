@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/dshmyz/gracedb/pkg/index"
 	"github.com/dshmyz/gracedb/pkg/types"
 )
 
@@ -59,16 +58,6 @@ func TestSnapshotRoundTrip_AllIndexTypes(t *testing.T) {
 			}
 			if err := s.LoadIndex("c"); err != nil {
 				t.Fatal(err)
-			}
-
-			// IVF needs trained centroids to be persisted and restored.
-			s.mu.RLock()
-			loaded := s.indexes[coll.ID]
-			s.mu.RUnlock()
-			if ivf, ok := loaded.(*index.IVFIndex); ok {
-				if err := ivf.Train(); err != nil {
-					t.Fatalf("train ivf: %v", err)
-				}
 			}
 
 			if err := s.SaveIndex("c"); err != nil {

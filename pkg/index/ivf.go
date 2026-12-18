@@ -13,24 +13,46 @@ import (
 // IVFIndex is an Inverted File Index for vectors.
 // Vectors are partitioned into clusters, and search is performed
 // only in the nearest nprobe clusters.
+const defaultIVFIterations = 10
+
 type IVFIndex struct {
-	nclusters int
-	nprobe    int
-	centroids [][]float32      // cluster centroids
-	clusters  map[int][]string // cluster_id -> vector IDs
-	vectors   map[string][]float32
-	rng       *rand.Rand
+	nclusters     int
+	nprobe        int
+	maxIterations int
+	centroids     [][]float32      // cluster centroids
+	clusters      map[int][]string // cluster_id -> vector IDs
+	vectors       map[string][]float32
+	rng           *rand.Rand
 }
 
 // NewIVFIndex creates a new IVF index.
 func NewIVFIndex(nclusters, nprobe int) *IVFIndex {
 	return &IVFIndex{
-		nclusters: nclusters,
-		nprobe:    nprobe,
-		clusters:  make(map[int][]string),
-		vectors:   make(map[string][]float32),
-		rng:       rand.New(rand.NewSource(42)),
+		nclusters:     nclusters,
+		nprobe:        nprobe,
+		maxIterations: defaultIVFIterations,
+		clusters:      make(map[int][]string),
+		vectors:       make(map[string][]float32),
+		rng:           rand.New(rand.NewSource(42)),
 	}
+}
+
+// MaxIterations returns the maximum number of k-means refinement iterations
+// used by Train.
+func (ivf *IVFIndex) MaxIterations() int {
+	if ivf.maxIterations <= 0 {
+		return defaultIVFIterations
+	}
+	return ivf.maxIterations
+}
+
+// SetMaxIterations sets the maximum number of k-means refinement iterations.
+// Values <= 0 restore the default of 10.
+func (ivf *IVFIndex) SetMaxIterations(n int) {
+	if n <= 0 {
+		n = defaultIVFIterations
+	}
+	ivf.maxIterations = n
 }
 
 // Insert adds a single vector.
@@ -92,6 +114,23 @@ func (ivf *IVFIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	return results, nil
 }
 
+// MatchIVFParams reports whether every IVF index contained in idx (including
+// those nested inside a MultiIndex) uses the given nclusters/nprobe. Non-IVF
+// indexes always match.
+func MatchIVFParams(idx Index, nclusters, nprobe, maxIterations int) bool {
+	switch v := idx.(type) {
+	case *IVFIndex:
+		return v.nclusters == nclusters && v.nprobe == nprobe && v.MaxIterations() == maxIterations
+	case *MultiIndex:
+		for _, sub := range v.indexes {
+			if !MatchIVFParams(sub, nclusters, nprobe, maxIterations) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // EnsureTrained trains the index when it has not been trained yet. Calling it
 // on an already-trained index is a no-op, so persisted centroids are not
 // recomputed on snapshot load.
@@ -127,28 +166,32 @@ func (ivf *IVFIndex) exactScan(query []float32, topK int) []SearchResult {
 	return results
 }
 
-// Train initializes centroids using k-means++ style initialization.
+// Train initializes centroids with k-means++ seeding and then runs Lloyd
+// k-means iterations (assign to nearest centroid, recompute centroids as
+// cluster means) until assignments stabilize or MaxIterations is reached.
+// IDs are sorted before training so results are deterministic.
 func (ivf *IVFIndex) Train() error {
 	if len(ivf.vectors) < ivf.nclusters {
 		return fmt.Errorf("ivf: need at least %d vectors for %d clusters", ivf.nclusters, ivf.nclusters)
 	}
 
-	// Collect all vectors.
+	// Collect and sort IDs so initialization, assignment and tie-breaking are
+	// deterministic regardless of map iteration order.
 	allIDs := make([]string, 0, len(ivf.vectors))
 	for id := range ivf.vectors {
 		allIDs = append(allIDs, id)
 	}
-	// Sort so centroid initialization and cluster assignment are deterministic
-	// regardless of map iteration order.
 	sort.Strings(allIDs)
 
-	// Initialize centroids with k-means++.
-	ivf.centroids = make([][]float32, ivf.nclusters)
-	ivf.centroids[0] = ivf.vectors[allIDs[ivf.rng.Intn(len(allIDs))]]
+	dim := len(ivf.vectors[allIDs[0]])
 
+	// k-means++ seeding using squared-distance weights.
+	ivf.centroids = make([][]float32, ivf.nclusters)
+	first := allIDs[ivf.rng.Intn(len(allIDs))]
+	ivf.centroids[0] = append([]float32(nil), ivf.vectors[first]...)
 	for c := 1; c < ivf.nclusters; c++ {
-		// Compute distances to nearest centroid.
 		distances := make([]float64, len(allIDs))
+		total := 0.0
 		for i, id := range allIDs {
 			minDist := math.MaxFloat64
 			for j := 0; j < c; j++ {
@@ -157,31 +200,73 @@ func (ivf *IVFIndex) Train() error {
 					minDist = d
 				}
 			}
-			distances[i] = minDist
+			distances[i] = minDist * minDist
+			total += distances[i]
+		}
+		chosen := allIDs[0]
+		if total > 0 {
+			r := ivf.rng.Float64() * total
+			acc := 0.0
+			for i, d := range distances {
+				acc += d
+				if acc >= r {
+					chosen = allIDs[i]
+					break
+				}
+			}
+		}
+		ivf.centroids[c] = append([]float32(nil), ivf.vectors[chosen]...)
+	}
+
+	// Initial assignment.
+	assignments := make([]int, len(allIDs))
+	for i, id := range allIDs {
+		assignments[i] = ivf.assignCluster(ivf.vectors[id])
+	}
+
+	// Lloyd iterations: recompute centroids as cluster means, then reassign.
+	for iter := 0; iter < ivf.MaxIterations(); iter++ {
+		counts := make([]int, ivf.nclusters)
+		sums := make([][]float64, ivf.nclusters)
+		for c := range sums {
+			sums[c] = make([]float64, dim)
+		}
+		for i, id := range allIDs {
+			c := assignments[i]
+			counts[c]++
+			vec := ivf.vectors[id]
+			for d := 0; d < dim && d < len(vec); d++ {
+				sums[c][d] += float64(vec[d])
+			}
+		}
+		for c := 0; c < ivf.nclusters; c++ {
+			if counts[c] == 0 {
+				continue // keep previous centroid for empty clusters
+			}
+			next := make([]float32, dim)
+			for d := range next {
+				next[d] = float32(sums[c][d] / float64(counts[c]))
+			}
+			ivf.centroids[c] = next
 		}
 
-		// Choose next centroid with probability proportional to distance squared.
-		total := 0.0
-		for _, d := range distances {
-			total += d
-		}
-		r := ivf.rng.Float64() * total
-		acc := 0.0
-		for i, d := range distances {
-			acc += d
-			if acc >= r {
-				ivf.centroids[c] = make([]float32, len(ivf.vectors[allIDs[i]]))
-				copy(ivf.centroids[c], ivf.vectors[allIDs[i]])
-				break
+		changed := false
+		for i, id := range allIDs {
+			c := ivf.assignCluster(ivf.vectors[id])
+			if c != assignments[i] {
+				assignments[i] = c
+				changed = true
 			}
+		}
+		if !changed {
+			break
 		}
 	}
 
-	// Reassign vectors to clusters in sorted ID order for deterministic output.
 	ivf.clusters = make(map[int][]string)
-	for _, id := range allIDs {
-		cID := ivf.assignCluster(ivf.vectors[id])
-		ivf.clusters[cID] = append(ivf.clusters[cID], id)
+	for i, id := range allIDs {
+		c := assignments[i]
+		ivf.clusters[c] = append(ivf.clusters[c], id)
 	}
 
 	return nil
@@ -250,21 +335,23 @@ func (ivf *IVFIndex) Len() int {
 // SerializableIVF is the gob-serializable form of IVFIndex. All fields must be
 // exported for gob to encode them.
 type SerializableIVF struct {
-	NClusters int
-	NProbe    int
-	Centroids [][]float32
-	Clusters  map[int][]string
-	Vectors   map[string][]float32
+	NClusters     int
+	NProbe        int
+	MaxIterations int
+	Centroids     [][]float32
+	Clusters      map[int][]string
+	Vectors       map[string][]float32
 }
 
 // Save serializes the IVF index.
 func (ivf *IVFIndex) Save(w io.Writer) error {
 	s := SerializableIVF{
-		NClusters: ivf.nclusters,
-		NProbe:    ivf.nprobe,
-		Centroids: ivf.centroids,
-		Clusters:  ivf.clusters,
-		Vectors:   ivf.vectors,
+		NClusters:     ivf.nclusters,
+		NProbe:        ivf.nprobe,
+		MaxIterations: ivf.MaxIterations(),
+		Centroids:     ivf.centroids,
+		Clusters:      ivf.clusters,
+		Vectors:       ivf.vectors,
 	}
 	enc := gob.NewEncoder(w)
 	return enc.Encode(s)
@@ -279,6 +366,11 @@ func (ivf *IVFIndex) Load(r io.Reader) error {
 	}
 	ivf.nclusters = s.NClusters
 	ivf.nprobe = s.NProbe
+	if s.MaxIterations > 0 {
+		ivf.maxIterations = s.MaxIterations
+	} else {
+		ivf.maxIterations = defaultIVFIterations
+	}
 	ivf.centroids = s.Centroids
 	ivf.clusters = s.Clusters
 	ivf.vectors = s.Vectors

@@ -72,6 +72,22 @@ func WithVectorDim(dim int) Option {
 	}
 }
 
+// WithIVFConfig configures the IVF index: nClusters is the number of clusters
+// and nProbe the number of nearest clusters searched per query (1 <= nProbe
+// <= nClusters). Higher nProbe improves recall at the cost of scanning more
+// vectors. An optional iterations argument sets the maximum k-means refinement
+// iterations (<= 0 or omitted uses the default of 10). Defaults are 10
+// clusters, 3 probes and 10 iterations.
+func WithIVFConfig(nClusters, nProbe int, iterations ...int) Option {
+	iters := 0
+	if len(iterations) > 0 {
+		iters = iterations[0]
+	}
+	return func(c *types.Config) {
+		c.IVFConfig = &types.IVFConfig{NClusters: nClusters, NProbe: nProbe, Iterations: iters}
+	}
+}
+
 // WithEmbedderModel sets an explicit model identifier used for vector-space
 // validation. It takes precedence over an embedder implementing
 // types.ModelIdentifier, and is intended for embedders that cannot report a

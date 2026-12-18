@@ -121,6 +121,7 @@ db, _ := gracedb.Open("/tmp/data",
     gracedb.WithEmbedder(myEmbedder),       // types.Embedder interface
     gracedb.WithVectorDim(1536),            // optional: fixes and validates expected dimension
     gracedb.WithEmbedderModel("text-emb-3"),// optional: model identity (or implement types.ModelIdentifier)
+    gracedb.WithIVFConfig(10, 3),           // optional: IVF clusters, probes (1 <= probes <= clusters)
 )
 ```
 

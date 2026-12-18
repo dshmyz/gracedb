@@ -465,17 +465,21 @@ func (s *BadgerStore) LoadIndex(collectionName string) error {
 	// Try loading snapshot from Badger, but only when its recorded dimension
 	// matches the collection's current dimension. Snapshots without dimension
 	// metadata (written by older versions) are treated as untrusted.
+	ivfClusters, ivfProbe, ivfIterations := s.ivfParams()
 	if data, err := s.loadIndexSnapshot(coll.ID); err == nil && len(data) > 0 {
 		snapDim, dimErr := s.loadIndexSnapshotDim(coll.ID)
-		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil {
+		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil &&
+			index.MatchIVFParams(idx, ivfClusters, ivfProbe, ivfIterations) {
 			ensureTrainedIndex(idx)
 			s.mu.Lock()
 			s.indexes[coll.ID] = idx
 			s.mu.Unlock()
 			return nil
 		}
-		// Stale or corrupt snapshot: remove it so a cold load does not retry.
+		// Stale or corrupt snapshot (dimension or IVF parameters changed):
+		// remove it so a cold load does not retry, and rebuild with a fresh index.
 		_ = s.deleteIndexSnapshot(coll.ID)
+		idx = s.newIndex()
 	}
 
 	// Rebuild from stored vectors while holding the write lock so concurrent
@@ -617,6 +621,39 @@ func ensureTrainedIndex(idx index.Index) {
 	}
 }
 
+const (
+	defaultIVFClusters   = 10
+	defaultIVFProbe      = 3
+	defaultIVFIterations = 10
+)
+
+// validateIVFConfig checks IVF parameters; nil config means defaults.
+func validateIVFConfig(cfg *types.IVFConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Iterations < 0 {
+		return fmt.Errorf("%w: invalid IVF config: iterations=%d (must be >= 0; 0 uses default %d)",
+			types.ErrInvalidConfig, cfg.Iterations, defaultIVFIterations)
+	}
+	if cfg.NClusters < 1 || cfg.NProbe < 1 || cfg.NProbe > cfg.NClusters {
+		return fmt.Errorf("%w: invalid IVF config: clusters=%d nprobe=%d (require clusters >= 1 and 1 <= nprobe <= clusters)",
+			types.ErrInvalidConfig, cfg.NClusters, cfg.NProbe)
+	}
+	return nil
+}
+
+func (s *BadgerStore) ivfParams() (nclusters, nprobe, iterations int) {
+	if cfg := s.config.IVFConfig; cfg != nil && cfg.NClusters >= 1 && cfg.NProbe >= 1 {
+		iter := cfg.Iterations
+		if iter <= 0 {
+			iter = defaultIVFIterations
+		}
+		return cfg.NClusters, cfg.NProbe, iter
+	}
+	return defaultIVFClusters, defaultIVFProbe, defaultIVFIterations
+}
+
 func (s *BadgerStore) makeIndex(idxType string) index.Index {
 	switch idxType {
 	case "hnsw":
@@ -626,7 +663,10 @@ func (s *BadgerStore) makeIndex(idxType string) index.Index {
 		}
 		return index.NewHNSW(cfg.M, cfg.EfConstruction, cfg.EfSearch)
 	case "ivf":
-		return index.NewIVFIndex(10, 3)
+		nclusters, nprobe, iterations := s.ivfParams()
+		ivf := index.NewIVFIndex(nclusters, nprobe)
+		ivf.SetMaxIterations(iterations)
+		return ivf
 	case "lsh":
 		return index.NewLSHIndex(16, 4)
 	default:

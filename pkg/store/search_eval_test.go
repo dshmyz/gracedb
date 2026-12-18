@@ -42,13 +42,14 @@ func newEvalStore(t *testing.T, tc evalIndexCase) *BadgerStore {
 
 // Empirical recall@10 floors, measured with fixed seeds (data 42, queries
 // 1337, N=200, dim=16, topK=10) and deterministic embedding IDs:
-//   - ivf: mean 0.6433, min 0.4000 (default 10 clusters, nprobe 3)
+//   - ivf: mean 0.6933, min 0.3000 (default 10 clusters, nprobe 3, 10 Lloyd
+//     k-means iterations; was 0.6433 before Lloyd refinement)
 //   - lsh: mean 0.9400, min 0.1000 (default 16 hashes, 4 tables)
 //
 // Floors guard against regression; raise them only when the measured baseline
 // improves.
 const (
-	evalIVFMinRecall = 0.60
+	evalIVFMinRecall = 0.68
 	evalLSHMinRecall = 0.90
 )
 

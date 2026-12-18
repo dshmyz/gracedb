@@ -786,6 +786,10 @@ svc := memoryflow.New(db, planner, extractor,
 
 设置显式的模型标识用于向量空间校验，优先级高于嵌入器实现的 `types.ModelIdentifier`。
 
+### `gracedb.WithIVFConfig(nClusters, nProbe int, iterations ...int) Option`
+
+配置 IVF 索引的簇数、每次查询探测的最近簇数（`1 <= nProbe <= nClusters`），以及可选的 Lloyd k-means 质心迭代上限（省略或 `<= 0` 时默认 10）。默认 10 个簇、探测 3 个簇、10 次迭代。`nProbe` 越大召回越高、扫描向量越多；参数与已持久化快照不一致时，`LoadIndex` 会丢弃旧快照并按新参数重建。非法值会让 `Open` 返回 `types.ErrInvalidConfig`。
+
 ### `types.DefaultConfig() *types.Config`
 
 返回默认配置，含以下默认值：
@@ -844,6 +848,10 @@ svc := memoryflow.New(db, planner, extractor,
 
 `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll` 的返回结果：`Total`、`Migrated`、`Skipped`、`Dimension`、`Model`。
 
+### `types.IVFConfig`
+
+IVF 索引参数：`NClusters`（>= 1）、`NProbe`（1 <= `NProbe` <= `NClusters`）与 `Iterations`（Lloyd k-means 质心迭代上限；<= 0 使用默认值 10）。
+
 ### `types.ReembedOptions` / `types.ReembedProgress`
 
 `ReembedOptions{Context context.Context, BatchSize int, OnProgress func(ReembedProgress)}` 控制 `*WithOptions` 重嵌 API 的取消、批量大小和进度回调。`ReembedProgress{Scope string, Done, Total int}` 报告单个作用域内的进度（`"collection:<name>"` 或记忆桶 ID）。
@@ -881,6 +889,7 @@ RDF 术语和三元组。
 | `types.ErrInvalidVector` | 无效向量（空或 nil） |
 | `types.ErrEmbedderNotConfigured` | 未配置 Embedder |
 | `types.ErrEmptyText` | 空文本 |
+| `types.ErrInvalidConfig` | 配置非法（如 IVF 簇数/探测数） |
 
 ---
 

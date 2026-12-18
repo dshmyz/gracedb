@@ -11,4 +11,5 @@ var (
 	ErrEmbedderNotConfigured = errors.New("gracedb: embedder not configured")
 	ErrEmptyText             = errors.New("gracedb: empty text")
 	ErrClosed                = errors.New("gracedb: database is closed")
+	ErrInvalidConfig         = errors.New("gracedb: invalid config")
 )

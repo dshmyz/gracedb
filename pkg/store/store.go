@@ -57,6 +57,9 @@ func New(cfg *types.Config) (*BadgerStore, error) {
 // when cfg.Path is ""). graph and rdf share the same kv, so a non-badger backend
 // fully replaces storage.
 func NewWithKV(cfg *types.Config, kv KVBackend) (*BadgerStore, error) {
+	if err := validateIVFConfig(cfg.IVFConfig); err != nil {
+		return nil, err
+	}
 	if kv == nil {
 		opts := badger.DefaultOptions(cfg.Path).
 			WithInMemory(cfg.Path == "").

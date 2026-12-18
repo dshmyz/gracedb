@@ -777,6 +777,10 @@ Fixes the expected embedding dimension. `Open` verifies it against the embedder'
 
 Sets an explicit model identifier for vector-space validation. Takes precedence over an embedder implementing `types.ModelIdentifier`.
 
+### `gracedb.WithIVFConfig(nClusters, nProbe int, iterations ...int) Option`
+
+Configures the IVF index: number of clusters and number of nearest clusters probed per query (`1 <= nProbe <= nClusters`), plus an optional maximum number of Lloyd k-means refinement iterations (`<= 0` or omitted uses the default 10). Defaults are 10 clusters, 3 probes and 10 iterations. Higher `nProbe` raises recall at the cost of scanning more vectors; persisted snapshots built with different parameters are discarded and rebuilt on `LoadIndex`. Invalid values fail `Open` with `types.ErrInvalidConfig`.
+
 ---
 
 ## Data Types
@@ -816,6 +820,10 @@ Knowledge record with versioning and auto-chunking.
 ### `types.ReembedResult`
 
 Result of `ReembedCollection` / `ReembedMemoryBucket` / `ReembedAll`: `Total`, `Migrated`, `Skipped`, `Dimension`, `Model`.
+
+### `types.IVFConfig`
+
+IVF index parameters: `NClusters` (>= 1), `NProbe` (1 <= `NProbe` <= `NClusters`) and `Iterations` (maximum Lloyd k-means refinement iterations; <= 0 uses the default of 10).
 
 ### `types.ReembedOptions` / `types.ReembedProgress`
 
@@ -858,6 +866,7 @@ RDF term and triple.
 | `types.ErrInvalidVector` | Invalid vector (empty or nil) |
 | `types.ErrEmbedderNotConfigured` | Embedder not configured |
 | `types.ErrEmptyText` | Empty text |
+| `types.ErrInvalidConfig` | Invalid configuration (e.g. IVF cluster/probe counts) |
 
 ---
 

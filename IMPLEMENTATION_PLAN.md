@@ -604,3 +604,5 @@ $ go test ./...     # ✅ 全部通过
 - **等价性护栏**: 快照往返（五索引）、过滤/阈值（metadata/DocID/ACL/Threshold/选择性过滤）、flat scan fallback、混合检索冷加载稳定性
 - **评测暴露并修复的缺陷**: HNSW 近似 beam search 与 ef 候选数、IVF 训练确定性、MetadataExists 过滤条件、FTS/RRF/Multi 同分排序确定性
 - **IVF 自动训练**: `LoadIndex`/快照恢复/`RebuildVectorIndex`/重嵌/记忆索引自动 `EnsureTrained`，小集合回退精确扫描
+- **IVF 参数配置**: `types.IVFConfig{NClusters, NProbe, Iterations}` + `WithIVFConfig`，`Open` 校验 `ErrInvalidConfig`，快照参数不符时自动丢弃重建
+- **IVF 质心迭代**: `Train` 在 k-means++ 初始化后执行 Lloyd 迭代（均值更新 + 重新分配，空簇保留原质心，确定性排序）；默认 10/3 的 recall@10 从 0.6433 提升到 0.6933，评测下限 0.68
