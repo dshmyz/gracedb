@@ -809,6 +809,7 @@ func (s *BadgerStore) upsertMemoryIndex(bucketID, memoryID string, vector []floa
 	}
 	idx.RemoveVector(memoryID)
 	idx.Insert(vector, memoryID)
+	ensureTrainedIndex(idx)
 }
 
 func (s *BadgerStore) searchMemoryVectors(ctx context.Context, bucketID string, query []float32, topK int) (map[string]float32, error) {

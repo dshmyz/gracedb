@@ -595,3 +595,12 @@ $ go test ./...     # ✅ 全部通过
 - **阈值过滤**: 索引检索结果在返回前按 `SearchOptions.Threshold` 过滤
 - **索引序列化**: IVF/LSH 改为可 gob 序列化结构，LSH `Build(dim)` 重建桶，MultiIndex 增加长度前缀与魔数校验
 - **端到端测试**: `pkg/store/snapshot_e2e_test.go` 覆盖全部索引类型快照往返及模型切换后重嵌使快照失效
+
+
+### Phase 14：检索正确性/等价性评测护栏（已完成 ✅）
+
+- **评测辅助**: `pkg/store/search_eval_helpers_test.go` —— 固定种子数据集/查询、暴力余弦 ground truth、recall@K、确定性 Top-K 断言、确定性 embedding ID 写入
+- **质量护栏**: `TestSearchEval_QualityByIndexType` 覆盖 flat/hnsw/ivf/lsh/multi，实测阈值 flat/hnsw/multi=1.0、ivf≥0.60、lsh≥0.90
+- **等价性护栏**: 快照往返（五索引）、过滤/阈值（metadata/DocID/ACL/Threshold/选择性过滤）、flat scan fallback、混合检索冷加载稳定性
+- **评测暴露并修复的缺陷**: HNSW 近似 beam search 与 ef 候选数、IVF 训练确定性、MetadataExists 过滤条件、FTS/RRF/Multi 同分排序确定性
+- **IVF 自动训练**: `LoadIndex`/快照恢复/`RebuildVectorIndex`/重嵌/记忆索引自动 `EnsureTrained`，小集合回退精确扫描

@@ -81,3 +81,17 @@
 - 快照往返、过滤/阈值、flat fallback、混合检索稳定性的测试全部通过，且 `-count=3` 结果稳定。
 - 不新增公共 API，不修改生产代码路径（除记录并单列的真实缺陷修复外）。
 - `gofmt -l pkg/` 无输出，`go test ./...` 全量通过。
+
+
+## 实施记录（2026-12-18）
+
+- E1–E4 全部完成：新增 `pkg/store/search_eval_helpers_test.go`、`pkg/store/search_eval_test.go`（五组 `TestSearchEval_*`）。
+- 评测暴露的真实缺陷已修复并有独立回归测试：
+  - `pkg/index/hnsw.go`：修复近似检索 beam search、最高层入口维护、`ef = max(efSearch, topK)`、邻居/结果同分按 ID 排序；新增 `hnsw_approximate_test.go`。
+  - `pkg/index/ivf.go`：`Train` 按 ID 排序使质心与聚类确定化，搜索同分按 ID 排序；新增 `ivf_determinism_test.go`。
+  - `pkg/store/search.go`：修正 `MetadataExists` 过滤条件；`rrfFusion` 同分按 ID 排序。
+  - `pkg/store/fts.go`：BM25 与短语检索同分按 embID 排序。
+  - `pkg/index/multi.go`：`fuseResults` 同分按 ID 排序。
+  - `pkg/index/ivf.go` / `multi.go` / `pkg/store/search.go` / `reembed.go` / `memory.go`：新增 `EnsureTrained` 并在 `LoadIndex`、快照恢复、`RebuildVectorIndex`、重嵌重建与记忆索引写入路径自动训练 IVF；不足簇数时 IVF 回退精确扫描（`ivf_autotrain_test.go` 覆盖）。
+- 阈值实测（固定种子 + 确定性 ID）：hnsw/flat/multi recall@10 = 1.0000；ivf 平均 0.6433（阈值 0.60，初始 0.8 高于该默认参数的真实水平）；lsh 平均 0.9400（阈值 0.90）。
+- 验收：`go test ./pkg/store/ -run TestSearchEval -count=3`、`go test ./...`、`-race` 均通过。

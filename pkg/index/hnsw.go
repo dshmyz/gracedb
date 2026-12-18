@@ -62,155 +62,180 @@ func (h *HNSW) InsertBatch(vectors [][]float32, ids []string) {
 		h.vectors[id] = vec
 		level := h.randomLevel()
 		h.nodeLevels[id] = level
-
-		if level > h.maxLevel {
-			h.maxLevel = level
-		}
-
 		for l := 0; l <= level; l++ {
 			h.layers[l] = append(h.layers[l], id)
 		}
 
-		// For each layer this node participates in, find neighbors
-		for l := level; l >= 0; l-- {
-			if h.enter == "" {
-				h.enter = id
-				continue
+		if h.enter == "" {
+			h.enter = id
+			if level > h.maxLevel {
+				h.maxLevel = level
 			}
-			if _, ok := h.neighbors[l]; !ok {
+			continue
+		}
+
+		ep := h.enter
+		queryScore := func(nid string) float32 { return h.similarity(id, nid) }
+		// Greedily descend layers above the new node's level to find an entry point.
+		for l := h.maxLevel; l > level; l-- {
+			ep = h.greedyClosest(ep, l, queryScore)
+		}
+
+		top := level
+		if top > h.maxLevel {
+			top = h.maxLevel
+		}
+		for l := top; l >= 0; l-- {
+			candidates := h.searchLayerFrom(ep, l, h.efConstruction, queryScore)
+			kept := h.selectNeighbors(candidates, h.m)
+			if h.neighbors[l] == nil {
 				h.neighbors[l] = make(map[string]map[string]float32)
 			}
-
-			ef := h.efConstruction
-			if l == 0 {
-				ef = h.efSearch
-			}
-			candidates := h.searchLayer(id, l, ef)
-
-			// Keep top-M neighbors
-			kept := h.selectNeighbors(candidates, h.m)
-			if _, ok := h.neighbors[l][id]; !ok {
+			if h.neighbors[l][id] == nil {
 				h.neighbors[l][id] = make(map[string]float32)
 			}
 			for nid, score := range kept {
 				h.neighbors[l][id][nid] = score
-				// Add reverse link
-				if _, ok := h.neighbors[l][nid]; !ok {
+				if h.neighbors[l][nid] == nil {
 					h.neighbors[l][nid] = make(map[string]float32)
 				}
 				h.neighbors[l][nid][id] = score
 			}
-
-			// Prune neighbors that exceed M
-			for nid, nbrs := range h.neighbors[l] {
-				if len(nbrs) > h.m {
-					pruned := h.selectNeighbors(nbrs, h.m)
-					h.neighbors[l][nid] = pruned
-				}
+			h.pruneNeighbors(l, id)
+			for nid := range kept {
+				h.pruneNeighbors(l, nid)
 			}
+			if len(kept) > 0 {
+				bestID := ""
+				bestScore := float32(-math.MaxFloat32)
+				for nid, sc := range kept {
+					if sc > bestScore || (sc == bestScore && (bestID == "" || nid < bestID)) {
+						bestID, bestScore = nid, sc
+					}
+				}
+				ep = bestID
+			}
+		}
+
+		if level > h.maxLevel {
+			h.maxLevel = level
+			h.enter = id
 		}
 	}
 }
 
-// searchLayer finds the nearest neighbors of queryID in a given layer.
-func (h *HNSW) searchLayer(queryID string, layer, ef int) map[string]float32 {
-	visited := make(map[string]bool)
-	// candidates ordered by score ascending (best first via heap-like behavior)
-	type entry struct {
-		id    string
-		score float32
+type hnswEntry struct {
+	id    string
+	score float32
+}
+
+func hnswBetter(a, b hnswEntry) bool {
+	if a.score != b.score {
+		return a.score > b.score
 	}
+	return a.id < b.id
+}
 
-	var candidates []entry
-	added := make(map[string]bool)
-
-	// Start from entry point
-	if h.enter == "" {
-		return nil
+// greedyClosest moves to the highest-scoring neighbor at layer until no
+// neighbor improves the score, returning the best node found.
+func (h *HNSW) greedyClosest(start string, layer int, score func(string) float32) string {
+	if _, ok := h.vectors[start]; !ok {
+		return start
 	}
-
-	current := h.enter
-	currentScore := h.similarity(queryID, current)
-	visited[current] = true
-	candidates = append(candidates, entry{current, currentScore})
-	added[current] = true
-
-	// Greedy search to find the closest entry point
+	current := start
+	currentScore := score(current)
 	for {
 		best := current
 		bestScore := currentScore
-		for _, e := range candidates {
-			if visited[e.id] {
+		for nid := range h.neighborsForLayer(current, layer) {
+			if _, ok := h.vectors[nid]; !ok {
 				continue
 			}
-			for nb := range h.neighborsForLayer(e.id, layer) {
-				if visited[nb] {
-					continue
-				}
-				s := h.similarity(queryID, nb)
-				if s > bestScore {
-					best = nb
-					bestScore = s
-				}
+			s := score(nid)
+			if s > bestScore || (s == bestScore && nid < best) {
+				best, bestScore = nid, s
 			}
 		}
 		if best == current {
+			return current
+		}
+		current, currentScore = best, bestScore
+	}
+}
+
+// searchLayerFrom performs beam search on one HNSW layer starting at start,
+// keeping the best ef candidates. Neighbor iteration is sorted by ID so graph
+// construction stays deterministic for a given insertion order.
+func (h *HNSW) searchLayerFrom(start string, layer, ef int, score func(string) float32) map[string]float32 {
+	if start == "" {
+		return nil
+	}
+	if _, ok := h.vectors[start]; !ok {
+		return nil
+	}
+	if ef < 1 {
+		ef = 1
+	}
+	visited := map[string]bool{start: true}
+	startScore := score(start)
+	candidates := []hnswEntry{{start, startScore}}
+	results := []hnswEntry{{start, startScore}}
+
+	for len(candidates) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(candidates); i++ {
+			if hnswBetter(candidates[i], candidates[bestIdx]) {
+				bestIdx = i
+			}
+		}
+		c := candidates[bestIdx]
+		candidates = append(candidates[:bestIdx], candidates[bestIdx+1:]...)
+		if len(results) >= ef && hnswBetter(results[len(results)-1], c) {
 			break
 		}
-		current = best
-		currentScore = bestScore
-	}
 
-	// Now expand to ef candidates
-	// Sort candidates by score descending
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
-	})
-
-	// Expand using a priority queue approach
-	lowest := currentScore
-	expanded := 0
-	for expanded < ef {
-		bestCandidate := ""
-		bestScore := float32(-1)
-		for _, e := range candidates {
-			if visited[e.id] {
+		nbrs := h.neighborsForLayer(c.id, layer)
+		nids := make([]string, 0, len(nbrs))
+		for nid := range nbrs {
+			if _, ok := h.vectors[nid]; ok {
+				nids = append(nids, nid)
+			}
+		}
+		sort.Strings(nids)
+		for _, nid := range nids {
+			if visited[nid] {
 				continue
 			}
-			for nb := range h.neighborsForLayer(e.id, layer) {
-				if visited[nb] || added[nb] {
-					continue
-				}
-				s := h.similarity(queryID, nb)
-				if s > lowest {
-					if s > bestScore {
-						bestCandidate = nb
-						bestScore = s
-					}
-				}
+			visited[nid] = true
+			e := hnswEntry{nid, score(nid)}
+			if len(results) >= ef && !hnswBetter(e, results[len(results)-1]) {
+				continue
+			}
+			candidates = append(candidates, e)
+			results = append(results, e)
+			sort.Slice(results, func(i, j int) bool { return hnswBetter(results[i], results[j]) })
+			if len(results) > ef {
+				results = results[:ef]
 			}
 		}
-		if bestCandidate == "" {
-			break
-		}
-		visited[bestCandidate] = true
-		added[bestCandidate] = true
-		candidates = append(candidates, entry{bestCandidate, bestScore})
-		if bestScore < lowest {
-			lowest = bestScore
-		}
-		expanded++
 	}
 
-	// Return top results as map
-	result := make(map[string]float32)
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
-	})
-	for _, e := range candidates {
-		result[e.id] = e.score
+	out := make(map[string]float32, len(results))
+	for _, e := range results {
+		out[e.id] = e.score
 	}
-	return result
+	return out
+}
+
+func (h *HNSW) pruneNeighbors(layer int, id string) {
+	if h.neighbors[layer] == nil {
+		return
+	}
+	nbrs := h.neighbors[layer][id]
+	if len(nbrs) <= h.m {
+		return
+	}
+	h.neighbors[layer][id] = h.selectNeighbors(nbrs, h.m)
 }
 
 func (h *HNSW) neighborsForLayer(id string, layer int) map[string]float32 {
@@ -241,7 +266,10 @@ func (h *HNSW) selectNeighbors(candidates map[string]float32, m int) map[string]
 		pairs = append(pairs, pair{id, score})
 	}
 	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].score > pairs[j].score
+		if pairs[i].score != pairs[j].score {
+			return pairs[i].score > pairs[j].score
+		}
+		return pairs[i].id < pairs[j].id
 	})
 	if len(pairs) > m {
 		pairs = pairs[:m]
@@ -262,7 +290,7 @@ const hnswExactScanThreshold = 64
 
 // Search queries the index for the topK nearest neighbors.
 func (h *HNSW) Search(query []float32, topK int) ([]SearchResult, error) {
-	if h.enter == "" || len(h.vectors) == 0 {
+	if h.enter == "" || len(h.vectors) == 0 || topK <= 0 {
 		return nil, nil
 	}
 
@@ -271,38 +299,45 @@ func (h *HNSW) Search(query []float32, topK int) ([]SearchResult, error) {
 		return h.exactScan(query, topK), nil
 	}
 
-	// Navigate down layers to find entry point for layer 0
+	score := func(nid string) float32 {
+		v, ok := h.vectors[nid]
+		if !ok {
+			return 0
+		}
+		return h.similarityVec(query, v)
+	}
+
 	current := h.enter
-	for l := h.maxLevel; l > 0; l-- {
-		if nbrs := h.neighborsForLayer(current, l); nbrs != nil {
-			best := current
-			bestScore := h.similarityVec(query, h.vectors[current])
-			for nb := range nbrs {
-				s := h.similarityVec(query, h.vectors[nb])
-				if s > bestScore {
-					best = nb
-					bestScore = s
-				}
+	if _, ok := h.vectors[current]; !ok {
+		current = ""
+		for id := range h.vectors {
+			if current == "" || id < current {
+				current = id
 			}
-			current = best
+		}
+		if current == "" {
+			return nil, nil
 		}
 	}
-
-	// Search layer 0 with ef
-	candidates := h.searchLayerVec(query, current, h.efSearch)
-
-	// Return topK
-	type pair struct {
-		id    string
-		score float32
+	for l := h.maxLevel; l > 0; l-- {
+		current = h.greedyClosest(current, l, score)
 	}
-	pairs := make([]pair, 0, len(candidates))
-	for id, score := range candidates {
-		pairs = append(pairs, pair{id, score})
+
+	ef := h.efSearch
+	if topK > ef {
+		// Standard HNSW: candidates explored must be at least topK, otherwise
+		// filtered searches requesting the full candidate set silently lose
+		// results beyond efSearch.
+		ef = topK
 	}
-	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].score > pairs[j].score
-	})
+	candidates := h.searchLayerFrom(current, 0, ef, score)
+	pairs := make([]hnswEntry, 0, len(candidates))
+	for id, sc := range candidates {
+		if _, ok := h.vectors[id]; ok {
+			pairs = append(pairs, hnswEntry{id, sc})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return hnswBetter(pairs[i], pairs[j]) })
 	if len(pairs) > topK {
 		pairs = pairs[:topK]
 	}
@@ -340,87 +375,13 @@ func (h *HNSW) exactScan(query []float32, topK int) []SearchResult {
 }
 
 func (h *HNSW) searchLayerVec(query []float32, start string, ef int) map[string]float32 {
-	visited := make(map[string]bool)
-	type entry struct {
-		id    string
-		score float32
-	}
-
-	var candidates []entry
-	added := make(map[string]bool)
-
-	current := start
-	currentScore := h.similarityVec(query, h.vectors[current])
-	visited[current] = true
-	candidates = append(candidates, entry{current, currentScore})
-	added[current] = true
-
-	// Greedy search
-	for {
-		best := current
-		bestScore := currentScore
-		for _, e := range candidates {
-			if visited[e.id] {
-				continue
-			}
-			for nb := range h.neighborsForLayer(e.id, 0) {
-				if visited[nb] {
-					continue
-				}
-				s := h.similarityVec(query, h.vectors[nb])
-				if s > bestScore {
-					best = nb
-					bestScore = s
-				}
-			}
+	return h.searchLayerFrom(start, 0, ef, func(nid string) float32 {
+		v, ok := h.vectors[nid]
+		if !ok {
+			return 0
 		}
-		if best == current {
-			break
-		}
-		current = best
-		currentScore = bestScore
-	}
-
-	// Expand
-	lowest := currentScore
-	expanded := 0
-	for expanded < ef {
-		bestCandidate := ""
-		bestScore := float32(-1)
-		for _, e := range candidates {
-			if visited[e.id] {
-				continue
-			}
-			for nb := range h.neighborsForLayer(e.id, 0) {
-				if visited[nb] || added[nb] {
-					continue
-				}
-				s := h.similarityVec(query, h.vectors[nb])
-				if s > lowest {
-					if s > bestScore {
-						bestCandidate = nb
-						bestScore = s
-					}
-				}
-			}
-		}
-		if bestCandidate == "" {
-			break
-		}
-		visited[bestCandidate] = true
-		added[bestCandidate] = true
-		candidates = append(candidates, entry{bestCandidate, bestScore})
-		if bestScore < lowest {
-			lowest = bestScore
-		}
-		expanded++
-	}
-
-	result := make(map[string]float32)
-	for _, e := range candidates {
-		result[e.id] = e.score
-	}
-	return result
+		return h.similarityVec(query, v)
+	})
 }
 
 func (h *HNSW) similarityVec(a, b []float32) float32 {
@@ -490,6 +451,7 @@ func (h *HNSW) Load(r io.Reader) error {
 	h.nodeLevels = s.NodeLevels
 	h.neighbors = s.Neighbors
 	h.enter = s.Enter
+	h.rng = rand.New(rand.NewSource(42))
 	return nil
 }
 

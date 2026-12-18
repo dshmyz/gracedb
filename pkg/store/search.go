@@ -246,7 +246,7 @@ func matchesFilter(emb *types.Embedding, opts types.SearchOptions) bool {
 	if len(opts.ACL) > 0 && !hasACLMatch(emb.ACL, opts.ACL) {
 		return false
 	}
-	if len(opts.MetadataFilter) > 0 && !hasMetadataMatch(emb.Metadata, opts.MetadataFilter, opts.MetadataExists) {
+	if (len(opts.MetadataFilter) > 0 || len(opts.MetadataExists) > 0) && !hasMetadataMatch(emb.Metadata, opts.MetadataFilter, opts.MetadataExists) {
 		return false
 	}
 	return true
@@ -366,7 +366,10 @@ func rrfFusion(s *BadgerStore, collectionID string, vectorResults, ftsResults []
 	}
 
 	sort.Slice(order, func(i, j int) bool {
-		return scores[order[i]] > scores[order[j]]
+		if scores[order[i]] != scores[order[j]] {
+			return scores[order[i]] > scores[order[j]]
+		}
+		return order[i] < order[j]
 	})
 
 	if topK > 0 && len(order) > topK {
@@ -465,6 +468,7 @@ func (s *BadgerStore) LoadIndex(collectionName string) error {
 	if data, err := s.loadIndexSnapshot(coll.ID); err == nil && len(data) > 0 {
 		snapDim, dimErr := s.loadIndexSnapshotDim(coll.ID)
 		if dimErr == nil && snapDim > 0 && snapDim == dim && idx.Unmarshal(data) == nil {
+			ensureTrainedIndex(idx)
 			s.mu.Lock()
 			s.indexes[coll.ID] = idx
 			s.mu.Unlock()
@@ -490,6 +494,7 @@ func (s *BadgerStore) LoadIndex(collectionName string) error {
 		}
 		idx.Insert(vec, embID)
 	}
+	ensureTrainedIndex(idx)
 	s.indexes[coll.ID] = idx
 	return nil
 }
@@ -573,6 +578,7 @@ func (s *BadgerStore) RebuildVectorIndex(collectionName string) error {
 		idx.Insert(vec, embID)
 		indexed++
 	}
+	ensureTrainedIndex(idx)
 
 	s.indexes[coll.ID] = idx
 
@@ -593,6 +599,22 @@ func (s *BadgerStore) newIndex() index.Index {
 		return index.NewMultiIndex(indexes, nil)
 	}
 	return s.makeIndex(s.idxType)
+}
+
+// ensureTrainedIndex trains indexes that require a training pass (IVF and any
+// IVF nested inside MultiIndex). Small collections that cannot be trained yet
+// keep using the index's exact-scan fallback.
+func ensureTrainedIndex(idx index.Index) {
+	if idx == nil {
+		return
+	}
+	t, ok := idx.(interface{ EnsureTrained() error })
+	if !ok {
+		return
+	}
+	if err := t.EnsureTrained(); err != nil {
+		slog.Debug("vector index left untrained; search falls back to exact scan", "err", err)
+	}
 }
 
 func (s *BadgerStore) makeIndex(idxType string) index.Index {

@@ -326,6 +326,7 @@ func (s *BadgerStore) rebuildCollectionIndexLocked(collectionID string, dim int)
 		}
 		idx.Insert(vec, embID)
 	}
+	ensureTrainedIndex(idx)
 	s.indexes[collectionID] = idx
 	return nil
 }
@@ -353,6 +354,7 @@ func (s *BadgerStore) rebuildMemoryIndexLocked(bucketID string, dim int) error {
 	if indexed == 0 {
 		return nil
 	}
+	ensureTrainedIndex(idx)
 	s.memoryIndexes[bucketID] = idx
 	return nil
 }

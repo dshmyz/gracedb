@@ -52,6 +52,11 @@ func (ivf *IVFIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	if len(ivf.vectors) == 0 {
 		return nil, nil
 	}
+	// Untrained index (e.g. fewer vectors than clusters, or before automatic
+	// training ran): fall back to an exact linear scan over all vectors.
+	if len(ivf.centroids) == 0 {
+		return ivf.exactScan(query, topK), nil
+	}
 
 	// Find nearest clusters.
 	nearestClusters := ivf.nearestCentroids(query, ivf.nprobe)
@@ -71,7 +76,10 @@ func (ivf *IVFIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	}
 
 	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].score > pairs[j].score
+		if pairs[i].score != pairs[j].score {
+			return pairs[i].score > pairs[j].score
+		}
+		return pairs[i].id < pairs[j].id
 	})
 	if len(pairs) > topK {
 		pairs = pairs[:topK]
@@ -82,6 +90,41 @@ func (ivf *IVFIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 		results[i] = SearchResult{ID: p.id, Score: p.score}
 	}
 	return results, nil
+}
+
+// EnsureTrained trains the index when it has not been trained yet. Calling it
+// on an already-trained index is a no-op, so persisted centroids are not
+// recomputed on snapshot load.
+func (ivf *IVFIndex) EnsureTrained() error {
+	if len(ivf.centroids) > 0 {
+		return nil
+	}
+	return ivf.Train()
+}
+
+func (ivf *IVFIndex) exactScan(query []float32, topK int) []SearchResult {
+	type pair struct {
+		id    string
+		score float32
+	}
+	pairs := make([]pair, 0, len(ivf.vectors))
+	for id, vec := range ivf.vectors {
+		pairs = append(pairs, pair{id, cosineSimilarity(query, vec)})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].score != pairs[j].score {
+			return pairs[i].score > pairs[j].score
+		}
+		return pairs[i].id < pairs[j].id
+	})
+	if topK > 0 && len(pairs) > topK {
+		pairs = pairs[:topK]
+	}
+	results := make([]SearchResult, len(pairs))
+	for i, p := range pairs {
+		results[i] = SearchResult{ID: p.id, Score: p.score}
+	}
+	return results
 }
 
 // Train initializes centroids using k-means++ style initialization.
@@ -95,6 +138,9 @@ func (ivf *IVFIndex) Train() error {
 	for id := range ivf.vectors {
 		allIDs = append(allIDs, id)
 	}
+	// Sort so centroid initialization and cluster assignment are deterministic
+	// regardless of map iteration order.
+	sort.Strings(allIDs)
 
 	// Initialize centroids with k-means++.
 	ivf.centroids = make([][]float32, ivf.nclusters)
@@ -131,10 +177,10 @@ func (ivf *IVFIndex) Train() error {
 		}
 	}
 
-	// Reassign vectors to clusters.
+	// Reassign vectors to clusters in sorted ID order for deterministic output.
 	ivf.clusters = make(map[int][]string)
-	for id, vec := range ivf.vectors {
-		cID := ivf.assignCluster(vec)
+	for _, id := range allIDs {
+		cID := ivf.assignCluster(ivf.vectors[id])
 		ivf.clusters[cID] = append(ivf.clusters[cID], id)
 	}
 

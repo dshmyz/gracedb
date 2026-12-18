@@ -78,6 +78,19 @@ func (m *MultiIndex) Search(query []float32, topK int) ([]SearchResult, error) {
 	return fused, nil
 }
 
+// EnsureTrained trains every sub-index that supports lazy training (currently
+// IVFIndex). Already-trained indexes are left untouched.
+func (m *MultiIndex) EnsureTrained() error {
+	for _, idx := range m.indexes {
+		if t, ok := idx.(interface{ EnsureTrained() error }); ok {
+			if err := t.EnsureTrained(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Len returns the number of vectors (from first index).
 func (m *MultiIndex) Len() int {
 	if len(m.indexes) == 0 {
@@ -186,7 +199,10 @@ func fuseResults(allResults [][]SearchResult, weights []float64, topK int) []Sea
 	}
 
 	sort.Slice(order, func(i, j int) bool {
-		return scores[order[i]] > scores[order[j]]
+		if scores[order[i]] != scores[order[j]] {
+			return scores[order[i]] > scores[order[j]]
+		}
+		return order[i] < order[j]
 	})
 
 	if topK > 0 && len(order) > topK {

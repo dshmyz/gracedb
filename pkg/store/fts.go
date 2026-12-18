@@ -475,7 +475,10 @@ func (s *BadgerStore) searchFTSWithScore(collectionID string, query string, opts
 		results = append(results, ftsResult{embID, score})
 	}
 	sort.Slice(results, func(i, j int) bool {
-		return results[i].score > results[j].score
+		if results[i].score != results[j].score {
+			return results[i].score > results[j].score
+		}
+		return results[i].embID < results[j].embID
 	})
 
 	return results, nil
@@ -527,7 +530,10 @@ func (s *BadgerStore) searchPhrase(collectionID string, tokens []string) ([]ftsR
 	}
 
 	sort.Slice(results, func(i, j int) bool {
-		return results[i].score > results[j].score
+		if results[i].score != results[j].score {
+			return results[i].score > results[j].score
+		}
+		return results[i].embID < results[j].embID
 	})
 	return results, nil
 }
