@@ -51,43 +51,54 @@ func (s *BadgerStore) Search(collectionName string, query []float32, opts types.
 		}
 	}
 
+	// Candidate over-fetch for reranking: retrieve more candidates than TopK so
+	// a reranker can promote items that initially ranked below the cutoff.
+	fetchK := opts.TopK
+	if opts.Reranker != nil && opts.RerankCandidates > 0 && (fetchK <= 0 || opts.RerankCandidates > fetchK) {
+		fetchK = opts.RerankCandidates
+	}
+	retrievalOpts := opts
+	retrievalOpts.TopK = fetchK
+
 	var vectorResults []types.ScoredEmbedding
 	var ftsResults []types.ScoredEmbedding
 
 	if useVector && len(query) > 0 {
-		vectorResults, err = s.vectorSearch(ctx, collectionID, query, opts)
+		vectorResults, err = s.vectorSearch(ctx, collectionID, query, retrievalOpts)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if useText && opts.QueryText != "" {
-		ftsResults, err = s.SearchFTSWithContent(collectionID, opts.QueryText, opts.TopK)
+		ftsResults, err = s.SearchFTSWithContent(collectionID, opts.QueryText, fetchK)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// If only one search type, apply reranker and return.
-	if !useVector || len(vectorResults) == 0 {
-		if opts.Reranker != nil && len(ftsResults) > 0 {
-			return opts.Reranker.Rerank(opts.QueryText, ftsResults)
-		}
-		return ftsResults, nil
-	}
-	if !useText || len(ftsResults) == 0 {
-		if opts.Reranker != nil && len(vectorResults) > 0 {
-			return opts.Reranker.Rerank(opts.QueryText, vectorResults)
-		}
-		return vectorResults, nil
+	var results []types.ScoredEmbedding
+	switch {
+	case !useVector || len(vectorResults) == 0:
+		results = ftsResults
+	case !useText || len(ftsResults) == 0:
+		results = vectorResults
+	default:
+		results = rrfFusion(s, collectionID, vectorResults, ftsResults, fetchK)
 	}
 
-	// Hybrid: RRF fusion
-	results := rrfFusion(s, collectionID, vectorResults, ftsResults, opts.TopK)
-
-	// Apply reranker if configured.
 	if opts.Reranker != nil && len(results) > 0 {
-		return opts.Reranker.Rerank(opts.QueryText, results)
+		if cr, ok := opts.Reranker.(types.ContextReranker); ok {
+			results, err = cr.RerankContext(ctx, opts.QueryText, results)
+		} else {
+			results, err = opts.Reranker.Rerank(opts.QueryText, results)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.TopK > 0 && len(results) > opts.TopK {
+		results = results[:opts.TopK]
 	}
 
 	// Log slow queries.

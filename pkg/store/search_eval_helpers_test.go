@@ -162,6 +162,40 @@ func recallAtK(gotIDs, truthIDs []string, k int) float64 {
 	return float64(hits) / float64(denom)
 }
 
+// ndcgAtK computes NDCG@k for ranked IDs using graded relevance values.
+// Documents absent from relevance have relevance 0.
+func ndcgAtK(gotIDs []string, relevance map[string]float64, k int) float64 {
+	dcg := 0.0
+	n := len(gotIDs)
+	if k > 0 && n > k {
+		n = k
+	}
+	for i := 0; i < n; i++ {
+		rel := relevance[gotIDs[i]]
+		if rel > 0 {
+			dcg += (math.Pow(2, rel) - 1) / math.Log2(float64(i+2))
+		}
+	}
+	ideal := make([]float64, 0, len(relevance))
+	for _, rel := range relevance {
+		if rel > 0 {
+			ideal = append(ideal, rel)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.Float64Slice(ideal)))
+	idcg := 0.0
+	if k > 0 && len(ideal) > k {
+		ideal = ideal[:k]
+	}
+	for i, rel := range ideal {
+		idcg += (math.Pow(2, rel) - 1) / math.Log2(float64(i+2))
+	}
+	if idcg == 0 {
+		return 1
+	}
+	return dcg / idcg
+}
+
 func evalResultIDs(results []types.ScoredEmbedding) []string {
 	ids := make([]string, len(results))
 	for i, r := range results {

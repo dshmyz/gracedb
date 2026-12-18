@@ -607,3 +607,11 @@ $ go test ./...     # ✅ 全部通过
 - **IVF 参数配置**: `types.IVFConfig{NClusters, NProbe, Iterations}` + `WithIVFConfig`，`Open` 校验 `ErrInvalidConfig`，快照参数不符时自动丢弃重建
 - **HNSW 参数配置**: `types.HNSWConfig{M, EfConstruction, EfSearch}` + `WithHNSWConfig`，零值用默认 16/64/50，负数 `ErrInvalidConfig`，快照参数不符时丢弃重建；`MatchHNSWParams` 递归覆盖 MultiIndex
 - **IVF 质心迭代**: `Train` 在 k-means++ 初始化后执行 Lloyd 迭代（均值更新 + 重新分配，空簇保留原质心，确定性排序）；默认 10/3 的 recall@10 从 0.6433 提升到 0.6933，评测下限 0.68
+
+
+### Phase 15：Rerank 工程化（已完成 ✅）
+
+- **候选过采样**: `SearchOptions.RerankCandidates` 在设置 `Reranker` 时先扩大召回候选池，重排后截断到 `TopK`；覆盖向量、全文与混合检索路径，Reranker 错误透传
+- **重排适配器**: 新增 `pkg/rerank.HTTPReranker`（Jina/Cohere 风格 `/rerank` 远程 cross-encoder，Bearer 鉴权、部分结果补齐、错误处理）
+- **内置重排确定性**: BM25/Cosine/RRFFusion 同分按 ID 排序
+- **评测与示例**: `ndcgAtK` 与 `TestSearchEval_RerankImprovesNDCG`（重排前后 NDCG@5 对比），`examples/rerank_cross_encoder` 端到端示例

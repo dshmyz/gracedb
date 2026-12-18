@@ -80,6 +80,11 @@ type SearchOptions struct {
 	QueryText string
 	// Reranker applies secondary re-ranking after initial retrieval. Nil = skip.
 	Reranker Reranker
+	// RerankCandidates, when > 0 and Reranker is set, over-fetches this many
+	// candidates before reranking and then truncates the reranked list to TopK.
+	// Values smaller than TopK are clamped to TopK; 0 means no over-fetch
+	// (rerank only the TopK candidates).
+	RerankCandidates int
 	// Context carries a deadline/cancellation for search. If nil,
 	// context.Background() is used. Pass a context with timeout to prevent
 	// vector searches from blocking indefinitely.

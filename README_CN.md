@@ -353,6 +353,24 @@ fmt.Println(res.Total, res.Migrated, res.Skipped, res.Dimension, res.Model)
 - 旧版本数据库缺少 `dim:*` 元数据时，会从第一条存储向量推断维度。
 - 无法自行报告模型身份的嵌入器可使用 `WithEmbedderModel` 或 `db.SetEmbedderModel`。
 
+## 重排（Rerank）
+
+重排是向量/全文/混合检索之后的可选第二阶段：先用 `RerankCandidates` 扩大候选池，再用 `types.Reranker`（内置 BM25/Cosine、自定义 cross-encoder 或 HTTP 适配器）重新打分，最后截断到 `TopK`。
+
+```go
+import "github.com/dshmyz/gracedb/pkg/rerank"
+
+results, err := db.Search("docs", queryVec, types.SearchOptions{
+    TopK:             10,
+    UseVectorSearch:  true,
+    QueryText:        query,
+    Reranker:         rerank.NewHTTPReranker("https://api.jina.ai/v1/rerank", model, apiKey),
+    RerankCandidates: 50, // 先对 50 个候选重排，再返回前 10
+})
+```
+
+Reranker 返回的错误会从 `Search` 直接返回。可运行示例见 `examples/rerank_cross_encoder`（环境变量 `RERANK_ENDPOINT`、`RERANK_MODEL`，可选 `RERANK_API_KEY`）。
+
 ## 示例
 
 ```bash
@@ -360,6 +378,7 @@ go run examples/main.go              # 完整 API 演示
 go run examples/llm_reflector        # 接入自定义 LLM KnowledgeMemoryReflector
 go run examples/llm_extractor        # 接入自定义 LLM 实体/关系提取器
 go run examples/sparql_modifiers     # 通过内嵌 Go API 使用 SPARQL FILTER / ORDER BY / LIMIT
+go run examples/rerank_cross_encoder # 使用 RerankCandidates 与远程 cross-encoder 重排
 ```
 
 ## 测试

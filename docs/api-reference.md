@@ -177,6 +177,9 @@ db, err := gracedb.Open("/tmp/data",
 | `ACL` | `[]string` | 访问控制列表过滤 |
 | `MetadataExists` | `[]string` | 要求指定元数据键存在 |
 | `DocID` | `string` | 按文档 ID 过滤 |
+| `QueryText` | `string` | 原始文本查询，用于 FTS 与 Reranker |
+| `Reranker` | `types.Reranker` | 检索后的二次重排，nil 跳过 |
+| `RerankCandidates` | `int` | 设置 `Reranker` 时的候选池大小（> 0，小于 `TopK` 时按 `TopK` 处理）；重排后截断到 `TopK`。0 表示仅对 `TopK` 个候选重排 |
 
 ### `(*DB).SearchFTS(collectionName string, query string) ([]string, error)`
 
@@ -185,6 +188,20 @@ db, err := gracedb.Open("/tmp/data",
 ### `(*DB).SearchFTSWithContent(collectionName string, query string, topK int) ([]types.ScoredEmbedding, error)`
 
 全文检索，返回带内容的 ScoredEmbedding。
+
+### 重排（Rerank）
+
+`types.Reranker` 只有一个方法：`Rerank(query string, candidates []types.ScoredEmbedding) ([]types.ScoredEmbedding, error)`。设置 `SearchOptions.Reranker`（配合 `QueryText`）后，`Search` 会对召回结果重新排序；设置 `RerankCandidates` 可以先扩大候选池（如 Top-50），重排后再截断到 `TopK`。Reranker 返回错误会直接从 `Search` 返回。
+
+`pkg/store` 内置 `NewBM25Reranker()` 与 `CosineReranker`（词面/向量分数与原分数各占一半混合）；`pkg/rerank.NewHTTPReranker(endpoint, model, apiKey)` 调用远程 Jina/Cohere 风格 cross-encoder 接口（`POST {"model","query","documents"}`，返回 `{"results":[{"index","relevance_score"}]}`）。
+
+```go
+results, err := db.Search("docs", queryVec, types.SearchOptions{
+    TopK: 10, UseVectorSearch: true, QueryText: query,
+    Reranker: rerank.NewHTTPReranker(endpoint, model, apiKey),
+    RerankCandidates: 50, // 先对 50 个候选重排，再返回前 10
+})
+```
 
 ---
 

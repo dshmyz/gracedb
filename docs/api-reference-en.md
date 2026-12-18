@@ -186,6 +186,21 @@ Hybrid search supporting vector similarity, full-text search, or RRF-fused combi
 | `DocID` | `string` | Filter by document ID |
 | `QueryText` | `string` | Original text query for reranker |
 | `Reranker` | `types.Reranker` | Secondary re-ranking after retrieval |
+| `RerankCandidates` | `int` | Candidate pool size for reranking when `Reranker` is set (> 0; clamped to at least `TopK`); results are truncated to `TopK` after rerank. 0 reranks only the `TopK` candidates |
+
+### Reranking
+
+`types.Reranker` has one method: `Rerank(query string, candidates []types.ScoredEmbedding) ([]types.ScoredEmbedding, error)`. When `SearchOptions.Reranker` is set (with `QueryText`), `Search` re-ranks the retrieved results. Set `RerankCandidates` to over-fetch a larger candidate pool (e.g. Top-50) before reranking; the final list is truncated to `TopK`. Reranker errors are returned from `Search`.
+
+Built-in rerankers in `pkg/store`: `NewBM25Reranker()` and `CosineReranker` (blend term/vector scores with the original score). `pkg/rerank.NewHTTPReranker(endpoint, model, apiKey)` calls a remote Jina/Cohere-style cross-encoder endpoint (`POST {"model","query","documents"}` returning `{"results":[{"index","relevance_score"}]}`).
+
+```go
+results, err := db.Search("docs", queryVec, types.SearchOptions{
+    TopK: 10, UseVectorSearch: true, QueryText: query,
+    Reranker: rerank.NewHTTPReranker(endpoint, model, apiKey),
+    RerankCandidates: 50, // rerank 50 candidates, return top 10
+})
+```
 
 ---
 

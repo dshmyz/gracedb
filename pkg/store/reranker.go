@@ -72,7 +72,10 @@ func (r *BM25Reranker) Rerank(query string, candidates []types.ScoredEmbedding) 
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Score > candidates[j].Score
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score > candidates[j].Score
+		}
+		return candidates[i].ID < candidates[j].ID
 	})
 
 	return candidates, nil
@@ -126,7 +129,10 @@ func (r *CosineReranker) Rerank(query string, candidates []types.ScoredEmbedding
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Score > candidates[j].Score
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score > candidates[j].Score
+		}
+		return candidates[i].ID < candidates[j].ID
 	})
 
 	return candidates, nil
@@ -183,7 +189,10 @@ func RRFFusion(vectorResults, ftsResults []types.ScoredEmbedding, opts RRFFusion
 
 	// Sort by fused score.
 	sort.Slice(order, func(i, j int) bool {
-		return scores[order[i]] > scores[order[j]]
+		if scores[order[i]] != scores[order[j]] {
+			return scores[order[i]] > scores[order[j]]
+		}
+		return order[i] < order[j]
 	})
 
 	if opts.TopK > 0 && len(order) > opts.TopK {

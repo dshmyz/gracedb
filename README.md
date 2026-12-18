@@ -433,6 +433,24 @@ Notes:
 - Databases from older versions without `dim:*` metadata infer the dimension from the first stored vector.
 - For embedders that cannot report a model identity, use `WithEmbedderModel` or `db.SetEmbedderModel`.
 
+## Reranking
+
+Reranking is an optional second stage after vector/FTS/hybrid retrieval: fetch a wider candidate pool with `RerankCandidates`, score it with a `types.Reranker` (built-in BM25/Cosine, a custom cross-encoder, or the HTTP adapter), then truncate to `TopK`.
+
+```go
+import "github.com/dshmyz/gracedb/pkg/rerank"
+
+results, err := db.Search("docs", queryVec, types.SearchOptions{
+    TopK:             10,
+    UseVectorSearch:  true,
+    QueryText:        query,
+    Reranker:         rerank.NewHTTPReranker("https://api.jina.ai/v1/rerank", model, apiKey),
+    RerankCandidates: 50, // rerank 50 candidates, return top 10
+})
+```
+
+Reranker errors propagate from `Search`. See `examples/rerank_cross_encoder` for a runnable end-to-end example (`RERANK_ENDPOINT`, `RERANK_MODEL`, optional `RERANK_API_KEY`).
+
 ## Storage Key Format
 
 | Key Pattern | Purpose |
@@ -462,6 +480,7 @@ go run examples/main.go              # full API tour
 go run examples/llm_reflector        # wire your own LLM KnowledgeMemoryReflector
 go run examples/llm_extractor        # wire your own LLM entity/relation extractor
 go run examples/sparql_modifiers     # SPARQL FILTER / ORDER BY / LIMIT via embedded Go API
+go run examples/rerank_cross_encoder # remote cross-encoder reranking with RerankCandidates
 ```
 
 ## Testing
